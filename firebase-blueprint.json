@@ -1,0 +1,400 @@
+{
+  "entities": {
+    "AdminMarker": {
+      "title": "AdminMarker",
+      "description": "Marks a Firebase Auth UID as a system administrator.",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string", "maxLength": 160 },
+        "grantedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["email", "grantedAt"]
+    },
+    "StaffPrivateProfile": {
+      "title": "StaffPrivateProfile",
+      "description": "Private PII profile for a municipal staff member (strictly owner or admin).",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "gmail": { "type": "string", "maxLength": 160 },
+        "phone": { "type": "string", "maxLength": 32 },
+        "role": { "type": "string", "enum": ["executive", "department_head", "officer"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "gmail", "phone", "role", "createdAt", "updatedAt"]
+    },
+    "StaffDirectoryEntry": {
+      "title": "StaffDirectoryEntry",
+      "description": "Non-PII organizational directory record for staff members.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "employeeCode": { "type": "string", "maxLength": 32 },
+        "fullName": { "type": "string", "maxLength": 120 },
+        "position": { "type": "string", "maxLength": 140 },
+        "department": { "type": "string", "maxLength": 80 },
+        "role": { "type": "string", "enum": ["executive", "department_head", "officer"] },
+        "leaveQuotaAnnual": { "type": "number" },
+        "leaveUsedAnnual": { "type": "number" },
+        "leaveQuotaPersonal": { "type": "number" },
+        "leaveUsedPersonal": { "type": "number" },
+        "status": { "type": "string", "enum": ["active", "on_leave"] },
+        "joinedDate": { "type": "string", "maxLength": 20 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "uid",
+        "employeeCode",
+        "fullName",
+        "position",
+        "department",
+        "role",
+        "leaveQuotaAnnual",
+        "leaveUsedAnnual",
+        "leaveQuotaPersonal",
+        "leaveUsedPersonal",
+        "status",
+        "joinedDate",
+        "updatedAt"
+      ]
+    },
+    "ComplaintPrivate": {
+      "title": "ComplaintPrivate",
+      "description": "Full citizen complaint record including reporter contact details for staff.",
+      "type": "object",
+      "properties": {
+        "trackingCode": { "type": "string", "maxLength": 32, "pattern": "^[A-Z0-9\\-]+$" },
+        "category": { "type": "string", "maxLength": 64 },
+        "title": { "type": "string", "maxLength": 200 },
+        "description": { "type": "string", "maxLength": 2000 },
+        "village": { "type": "string", "maxLength": 120 },
+        "locationDetail": { "type": "string", "maxLength": 300 },
+        "reporterName": { "type": "string", "maxLength": 120 },
+        "reporterPhone": { "type": "string", "maxLength": 32 },
+        "urgency": { "type": "string", "enum": ["normal", "urgent", "emergency"] },
+        "status": { "type": "string", "enum": ["received", "assigned", "in_progress", "resolved"] },
+        "assignedDepartment": { "type": "string", "maxLength": 80 },
+        "assignedOfficer": { "type": "string", "maxLength": 120 },
+        "resolutionNote": { "type": "string", "maxLength": 1000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "trackingCode",
+        "category",
+        "title",
+        "description",
+        "village",
+        "locationDetail",
+        "reporterName",
+        "reporterPhone",
+        "urgency",
+        "status",
+        "assignedDepartment",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ComplaintTrackingPublic": {
+      "title": "ComplaintTrackingPublic",
+      "description": "Publicly readable non-PII complaint tracking document synced with ComplaintPrivate.",
+      "type": "object",
+      "properties": {
+        "trackingCode": { "type": "string", "maxLength": 32, "pattern": "^[A-Z0-9\\-]+$" },
+        "category": { "type": "string", "maxLength": 64 },
+        "title": { "type": "string", "maxLength": 200 },
+        "description": { "type": "string", "maxLength": 2000 },
+        "village": { "type": "string", "maxLength": 120 },
+        "phoneLast4": { "type": "string", "maxLength": 8 },
+        "urgency": { "type": "string", "enum": ["normal", "urgent", "emergency"] },
+        "status": { "type": "string", "enum": ["received", "assigned", "in_progress", "resolved"] },
+        "assignedDepartment": { "type": "string", "maxLength": 80 },
+        "assignedOfficer": { "type": "string", "maxLength": 120 },
+        "resolutionNote": { "type": "string", "maxLength": 1000 },
+        "timeline": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "trackingCode",
+        "category",
+        "title",
+        "description",
+        "village",
+        "phoneLast4",
+        "urgency",
+        "status",
+        "assignedDepartment",
+        "timeline",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "TaxRecord": {
+      "title": "TaxRecord",
+      "description": "Tax and municipal fee assessment and electronic receipt record.",
+      "type": "object",
+      "properties": {
+        "referenceNo": { "type": "string", "maxLength": 32, "pattern": "^[A-Z0-9\\-]+$" },
+        "citizenIdMasked": { "type": "string", "maxLength": 32 },
+        "lookupKey": { "type": "string", "maxLength": 32 },
+        "taxpayerName": { "type": "string", "maxLength": 140 },
+        "address": { "type": "string", "maxLength": 250 },
+        "category": { "type": "string", "maxLength": 100 },
+        "fiscalYear": { "type": "string", "maxLength": 10 },
+        "amount": { "type": "number" },
+        "dueDate": { "type": "string", "maxLength": 20 },
+        "status": { "type": "string", "enum": ["pending", "paid"] },
+        "paidAt": { "type": "string", "format": "date-time" },
+        "receiptNo": { "type": "string", "maxLength": 32 },
+        "paymentChannel": { "type": "string", "maxLength": 80 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "referenceNo",
+        "citizenIdMasked",
+        "lookupKey",
+        "taxpayerName",
+        "address",
+        "category",
+        "fiscalYear",
+        "amount",
+        "dueDate",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "NewsArticle": {
+      "title": "NewsArticle",
+      "description": "Public news, procurement announcement, or community activity.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "maxLength": 220 },
+        "summary": { "type": "string", "maxLength": 500 },
+        "content": { "type": "string", "maxLength": 5000 },
+        "category": { "type": "string", "maxLength": 64 },
+        "department": { "type": "string", "maxLength": 80 },
+        "publishedAt": { "type": "string", "maxLength": 32 },
+        "author": { "type": "string", "maxLength": 120 },
+        "authorUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "imageUrl": { "type": "string", "maxLength": 300 },
+        "pinned": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["title", "summary", "content", "category", "department", "publishedAt", "author", "authorUid", "createdAt"]
+    },
+    "InternalTask": {
+      "title": "InternalTask",
+      "description": "Internal municipal workflow task and progress tracker.",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string", "maxLength": 32 },
+        "title": { "type": "string", "maxLength": 200 },
+        "description": { "type": "string", "maxLength": 1500 },
+        "department": { "type": "string", "maxLength": 80 },
+        "assigneeName": { "type": "string", "maxLength": 120 },
+        "assigneeUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "priority": { "type": "string", "enum": ["low", "medium", "high"] },
+        "status": { "type": "string", "enum": ["todo", "in_progress", "review", "done"] },
+        "progress": { "type": "number" },
+        "dueDate": { "type": "string", "maxLength": 20 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["code", "title", "department", "assigneeName", "assigneeUid", "priority", "status", "progress", "dueDate", "createdAt", "updatedAt"]
+    },
+    "ApprovalDocument": {
+      "title": "ApprovalDocument",
+      "description": "Electronic official memo or procurement approval request.",
+      "type": "object",
+      "properties": {
+        "docNumber": { "type": "string", "maxLength": 40 },
+        "title": { "type": "string", "maxLength": 220 },
+        "docType": { "type": "string", "maxLength": 80 },
+        "department": { "type": "string", "maxLength": 80 },
+        "requesterName": { "type": "string", "maxLength": 120 },
+        "requesterUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "budgetAmount": { "type": "number" },
+        "summary": { "type": "string", "maxLength": 2000 },
+        "status": { "type": "string", "enum": ["pending", "approved", "returned", "rejected"] },
+        "approverName": { "type": "string", "maxLength": 120 },
+        "approverComment": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["docNumber", "title", "docType", "department", "requesterName", "requesterUid", "summary", "status", "createdAt", "updatedAt"]
+    },
+    "LeaveRequest": {
+      "title": "LeaveRequest",
+      "description": "Staff online leave request.",
+      "type": "object",
+      "properties": {
+        "staffUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "staffName": { "type": "string", "maxLength": 120 },
+        "department": { "type": "string", "maxLength": 80 },
+        "leaveType": { "type": "string", "maxLength": 40 },
+        "startDate": { "type": "string", "maxLength": 20 },
+        "endDate": { "type": "string", "maxLength": 20 },
+        "days": { "type": "number" },
+        "reason": { "type": "string", "maxLength": 500 },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "approverName": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["staffUid", "staffName", "department", "leaveType", "startDate", "endDate", "days", "reason", "status", "createdAt", "updatedAt"]
+    },
+    "AssetItem": {
+      "title": "AssetItem",
+      "description": "Municipal asset and office supply inventory item.",
+      "type": "object",
+      "properties": {
+        "assetCode": { "type": "string", "maxLength": 40 },
+        "name": { "type": "string", "maxLength": 160 },
+        "category": { "type": "string", "maxLength": 64 },
+        "departmentOwner": { "type": "string", "maxLength": 80 },
+        "totalQuantity": { "type": "number" },
+        "availableQuantity": { "type": "number" },
+        "unit": { "type": "string", "maxLength": 32 },
+        "condition": { "type": "string", "maxLength": 40 },
+        "location": { "type": "string", "maxLength": 140 },
+        "createdByUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["assetCode", "name", "category", "departmentOwner", "totalQuantity", "availableQuantity", "unit", "condition", "location", "createdByUid", "createdAt", "updatedAt"]
+    },
+    "AssetTransaction": {
+      "title": "AssetTransaction",
+      "description": "Immutable audit entry for asset checkout, return, repair, or restock.",
+      "type": "object",
+      "properties": {
+        "assetId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "assetName": { "type": "string", "maxLength": 160 },
+        "action": { "type": "string", "enum": ["เบิกจ่าย", "รับคืน", "ส่งซ่อม", "เพิ่มสต็อก"] },
+        "quantity": { "type": "number" },
+        "officerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "officerName": { "type": "string", "maxLength": 120 },
+        "department": { "type": "string", "maxLength": 80 },
+        "note": { "type": "string", "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["assetId", "assetName", "action", "quantity", "officerUid", "officerName", "department", "note", "createdAt"]
+    },
+    "MeetingRoom": {
+      "title": "MeetingRoom",
+      "description": "Meeting room catalog.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "maxLength": 140 },
+        "floor": { "type": "string", "maxLength": 80 },
+        "capacity": { "type": "number" },
+        "equipment": { "type": "string", "maxLength": 240 }
+      },
+      "required": ["name", "floor", "capacity", "equipment"]
+    },
+    "MeetingBooking": {
+      "title": "MeetingBooking",
+      "description": "Online meeting room reservation.",
+      "type": "object",
+      "properties": {
+        "roomId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "roomName": { "type": "string", "maxLength": 140 },
+        "title": { "type": "string", "maxLength": 200 },
+        "department": { "type": "string", "maxLength": 80 },
+        "organizerName": { "type": "string", "maxLength": 120 },
+        "organizerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "date": { "type": "string", "maxLength": 20 },
+        "startTime": { "type": "string", "maxLength": 10 },
+        "endTime": { "type": "string", "maxLength": 10 },
+        "attendeesCount": { "type": "number" },
+        "agenda": { "type": "string", "maxLength": 1000 },
+        "status": { "type": "string", "enum": ["confirmed", "cancelled"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["roomId", "roomName", "title", "department", "organizerName", "organizerUid", "date", "startTime", "endTime", "attendeesCount", "status", "createdAt", "updatedAt"]
+    },
+    "MissionNotification": {
+      "title": "MissionNotification",
+      "description": "Real-time mission alert for municipal staff.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "maxLength": 180 },
+        "message": { "type": "string", "maxLength": 500 },
+        "severity": { "type": "string", "enum": ["info", "warning", "urgent"] },
+        "category": { "type": "string", "maxLength": 50 },
+        "targetDepartment": { "type": "string", "maxLength": 80 },
+        "senderUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "readBy": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["title", "message", "severity", "category", "targetDepartment", "senderUid", "readBy", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/admins/{uid}": {
+      "schema": { "$ref": "#/entities/AdminMarker" },
+      "description": "Administrator privilege markers."
+    },
+    "/staff/{uid}": {
+      "schema": { "$ref": "#/entities/StaffPrivateProfile" },
+      "description": "Private PII staff profile isolated per UID."
+    },
+    "/staff_public/{uid}": {
+      "schema": { "$ref": "#/entities/StaffDirectoryEntry" },
+      "description": "Non-PII staff directory and leave balances."
+    },
+    "/complaints/{complaintId}": {
+      "schema": { "$ref": "#/entities/ComplaintPrivate" },
+      "description": "Full citizen complaint with reporter contact PII."
+    },
+    "/complaint_tracking/{complaintId}": {
+      "schema": { "$ref": "#/entities/ComplaintTrackingPublic" },
+      "description": "Publicly queryable real-time complaint status without reporter PII."
+    },
+    "/taxes/{taxId}": {
+      "schema": { "$ref": "#/entities/TaxRecord" },
+      "description": "Tax assessments and electronic payment receipts."
+    },
+    "/news/{newsId}": {
+      "schema": { "$ref": "#/entities/NewsArticle" },
+      "description": "Public news, procurement notices, and activities."
+    },
+    "/tasks/{taskId}": {
+      "schema": { "$ref": "#/entities/InternalTask" },
+      "description": "Internal municipal tasks and progress."
+    },
+    "/documents/{docId}": {
+      "schema": { "$ref": "#/entities/ApprovalDocument" },
+      "description": "Electronic memos and online approvals."
+    },
+    "/leaves/{leaveId}": {
+      "schema": { "$ref": "#/entities/LeaveRequest" },
+      "description": "Online staff leave applications."
+    },
+    "/assets/{assetId}": {
+      "schema": { "$ref": "#/entities/AssetItem" },
+      "description": "Municipal asset and office supply inventory."
+    },
+    "/asset_transactions/{txId}": {
+      "schema": { "$ref": "#/entities/AssetTransaction" },
+      "description": "Immutable asset checkout and return audit log."
+    },
+    "/meeting_rooms/{roomId}": {
+      "schema": { "$ref": "#/entities/MeetingRoom" },
+      "description": "Available meeting rooms."
+    },
+    "/meetings/{bookingId}": {
+      "schema": { "$ref": "#/entities/MeetingBooking" },
+      "description": "Meeting room reservations."
+    },
+    "/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/MissionNotification" },
+      "description": "Real-time mission notifications for staff."
+    }
+  }
+}

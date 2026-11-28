@@ -1,0 +1,731 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Default-Deny Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ==========================================
+    // Global Hardened Primitives
+    // ==========================================
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isVerifiedUser() && request.auth.uid == uid;
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerifiedUser() && request.auth.token.email == 'takhlisao@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() || (
+        isVerifiedUser() &&
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isStaff() {
+      return isAdmin() || (
+        isVerifiedUser() &&
+        exists(/databases/$(database)/documents/staff/$(request.auth.uid))
+      );
+    }
+
+    function isNonEmptyString(val, maxLen) {
+      return val is string && val.size() >= 1 && val.size() <= maxLen;
+    }
+
+    function isOptionalString(val, maxLen) {
+      return val is string && val.size() <= maxLen;
+    }
+
+    // ==========================================
+    // Entity Validation Blueprints
+    // ==========================================
+    function isValidAdminMarker(data) {
+      return data.keys().hasAll(['email', 'grantedAt']) &&
+        data.keys().hasOnly(['email', 'grantedAt']) &&
+        isNonEmptyString(data.email, 160) &&
+        data.grantedAt is timestamp;
+    }
+
+    function isValidStaffPrivate(data, uid) {
+      return data.keys().hasAll(['uid', 'gmail', 'phone', 'role', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'gmail', 'phone', 'role', 'createdAt', 'updatedAt']) &&
+        isValidId(data.uid) &&
+        data.uid == uid &&
+        isNonEmptyString(data.gmail, 160) &&
+        isOptionalString(data.phone, 32) &&
+        data.role in ['executive', 'department_head', 'officer'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidStaffPublic(data, uid) {
+      return data.keys().hasAll([
+          'uid', 'employeeCode', 'fullName', 'position', 'department', 'role',
+          'leaveQuotaAnnual', 'leaveUsedAnnual', 'leaveQuotaPersonal', 'leaveUsedPersonal',
+          'status', 'joinedDate', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid', 'employeeCode', 'fullName', 'position', 'department', 'role',
+          'leaveQuotaAnnual', 'leaveUsedAnnual', 'leaveQuotaPersonal', 'leaveUsedPersonal',
+          'status', 'joinedDate', 'updatedAt'
+        ]) &&
+        isValidId(data.uid) &&
+        data.uid == uid &&
+        isNonEmptyString(data.employeeCode, 32) &&
+        isNonEmptyString(data.fullName, 120) &&
+        isNonEmptyString(data.position, 140) &&
+        isNonEmptyString(data.department, 80) &&
+        data.role in ['executive', 'department_head', 'officer'] &&
+        data.leaveQuotaAnnual is number && data.leaveQuotaAnnual >= 0 && data.leaveQuotaAnnual <= 60 &&
+        data.leaveUsedAnnual is number && data.leaveUsedAnnual >= 0 && data.leaveUsedAnnual <= 60 &&
+        data.leaveQuotaPersonal is number && data.leaveQuotaPersonal >= 0 && data.leaveQuotaPersonal <= 60 &&
+        data.leaveUsedPersonal is number && data.leaveUsedPersonal >= 0 && data.leaveUsedPersonal <= 60 &&
+        data.status in ['active', 'on_leave'] &&
+        isNonEmptyString(data.joinedDate, 20) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidComplaintPrivate(data) {
+      return data.keys().hasAll([
+          'trackingCode', 'category', 'title', 'description', 'village',
+          'locationDetail', 'reporterName', 'reporterPhone', 'urgency',
+          'status', 'assignedDepartment', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'trackingCode', 'category', 'title', 'description', 'village',
+          'locationDetail', 'reporterName', 'reporterPhone', 'urgency',
+          'status', 'assignedDepartment', 'assignedOfficer', 'resolutionNote',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isNonEmptyString(data.trackingCode, 32) &&
+        data.trackingCode.matches('^[A-Z0-9\\-]+$') &&
+        isNonEmptyString(data.category, 64) &&
+        isNonEmptyString(data.title, 200) &&
+        isNonEmptyString(data.description, 2000) &&
+        isNonEmptyString(data.village, 120) &&
+        isNonEmptyString(data.locationDetail, 300) &&
+        isNonEmptyString(data.reporterName, 120) &&
+        isNonEmptyString(data.reporterPhone, 32) &&
+        data.urgency in ['normal', 'urgent', 'emergency'] &&
+        data.status in ['received', 'assigned', 'in_progress', 'resolved'] &&
+        isNonEmptyString(data.assignedDepartment, 80) &&
+        (!('assignedOfficer' in data) || isOptionalString(data.assignedOfficer, 120)) &&
+        (!('resolutionNote' in data) || isOptionalString(data.resolutionNote, 1000)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidComplaintTracking(data) {
+      return data.keys().hasAll([
+          'trackingCode', 'category', 'title', 'description', 'village',
+          'phoneLast4', 'urgency', 'status', 'assignedDepartment',
+          'timeline', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'trackingCode', 'category', 'title', 'description', 'village',
+          'phoneLast4', 'urgency', 'status', 'assignedDepartment',
+          'assignedOfficer', 'resolutionNote', 'timeline', 'createdAt', 'updatedAt'
+        ]) &&
+        isNonEmptyString(data.trackingCode, 32) &&
+        data.trackingCode.matches('^[A-Z0-9\\-]+$') &&
+        isNonEmptyString(data.category, 64) &&
+        isNonEmptyString(data.title, 200) &&
+        isNonEmptyString(data.description, 2000) &&
+        isNonEmptyString(data.village, 120) &&
+        isNonEmptyString(data.phoneLast4, 8) &&
+        data.urgency in ['normal', 'urgent', 'emergency'] &&
+        data.status in ['received', 'assigned', 'in_progress', 'resolved'] &&
+        isNonEmptyString(data.assignedDepartment, 80) &&
+        (!('assignedOfficer' in data) || isOptionalString(data.assignedOfficer, 120)) &&
+        (!('resolutionNote' in data) || isOptionalString(data.resolutionNote, 1000)) &&
+        data.timeline is list && data.timeline.size() >= 1 && data.timeline.size() <= 25 &&
+        data.timeline[0] is map &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidTaxRecord(data) {
+      return data.keys().hasAll([
+          'referenceNo', 'citizenIdMasked', 'lookupKey', 'taxpayerName',
+          'address', 'category', 'fiscalYear', 'amount', 'dueDate',
+          'status', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'referenceNo', 'citizenIdMasked', 'lookupKey', 'taxpayerName',
+          'address', 'category', 'fiscalYear', 'amount', 'dueDate',
+          'status', 'paidAt', 'receiptNo', 'paymentChannel', 'createdAt', 'updatedAt'
+        ]) &&
+        isNonEmptyString(data.referenceNo, 32) &&
+        data.referenceNo.matches('^[A-Z0-9\\-]+$') &&
+        isNonEmptyString(data.citizenIdMasked, 32) &&
+        isNonEmptyString(data.lookupKey, 32) &&
+        isNonEmptyString(data.taxpayerName, 140) &&
+        isNonEmptyString(data.address, 250) &&
+        isNonEmptyString(data.category, 100) &&
+        isNonEmptyString(data.fiscalYear, 10) &&
+        data.amount is number && data.amount > 0 && data.amount <= 10000000 &&
+        isNonEmptyString(data.dueDate, 20) &&
+        data.status in ['pending', 'paid'] &&
+        (!('paidAt' in data) || data.paidAt is timestamp) &&
+        (!('receiptNo' in data) || isOptionalString(data.receiptNo, 32)) &&
+        (!('paymentChannel' in data) || isOptionalString(data.paymentChannel, 80)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidNewsArticle(data) {
+      return data.keys().hasAll([
+          'title', 'summary', 'content', 'category', 'department',
+          'publishedAt', 'author', 'authorUid', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'title', 'summary', 'content', 'category', 'department',
+          'publishedAt', 'author', 'authorUid', 'imageUrl', 'pinned', 'createdAt'
+        ]) &&
+        isNonEmptyString(data.title, 220) &&
+        isNonEmptyString(data.summary, 500) &&
+        isNonEmptyString(data.content, 5000) &&
+        isNonEmptyString(data.category, 64) &&
+        isNonEmptyString(data.department, 80) &&
+        isNonEmptyString(data.publishedAt, 32) &&
+        isNonEmptyString(data.author, 120) &&
+        isValidId(data.authorUid) &&
+        (!('imageUrl' in data) || isOptionalString(data.imageUrl, 300)) &&
+        (!('pinned' in data) || data.pinned is bool) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidInternalTask(data) {
+      return data.keys().hasAll([
+          'code', 'title', 'department', 'assigneeName', 'assigneeUid',
+          'priority', 'status', 'progress', 'dueDate', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'code', 'title', 'description', 'department', 'assigneeName', 'assigneeUid',
+          'priority', 'status', 'progress', 'dueDate', 'createdAt', 'updatedAt'
+        ]) &&
+        isNonEmptyString(data.code, 32) &&
+        isNonEmptyString(data.title, 200) &&
+        (!('description' in data) || isOptionalString(data.description, 1500)) &&
+        isNonEmptyString(data.department, 80) &&
+        isNonEmptyString(data.assigneeName, 120) &&
+        isValidId(data.assigneeUid) &&
+        data.priority in ['low', 'medium', 'high'] &&
+        data.status in ['todo', 'in_progress', 'review', 'done'] &&
+        data.progress is number && data.progress >= 0 && data.progress <= 100 &&
+        isNonEmptyString(data.dueDate, 20) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidApprovalDocument(data) {
+      return data.keys().hasAll([
+          'docNumber', 'title', 'docType', 'department', 'requesterName',
+          'requesterUid', 'summary', 'status', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'docNumber', 'title', 'docType', 'department', 'requesterName',
+          'requesterUid', 'budgetAmount', 'summary', 'status',
+          'approverName', 'approverComment', 'createdAt', 'updatedAt'
+        ]) &&
+        isNonEmptyString(data.docNumber, 40) &&
+        isNonEmptyString(data.title, 220) &&
+        isNonEmptyString(data.docType, 80) &&
+        isNonEmptyString(data.department, 80) &&
+        isNonEmptyString(data.requesterName, 120) &&
+        isValidId(data.requesterUid) &&
+        (!('budgetAmount' in data) || (data.budgetAmount is number && data.budgetAmount >= 0)) &&
+        isNonEmptyString(data.summary, 2000) &&
+        data.status in ['pending', 'approved', 'returned', 'rejected'] &&
+        (!('approverName' in data) || isOptionalString(data.approverName, 120)) &&
+        (!('approverComment' in data) || isOptionalString(data.approverComment, 500)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidLeaveRequest(data) {
+      return data.keys().hasAll([
+          'staffUid', 'staffName', 'department', 'leaveType', 'startDate',
+          'endDate', 'days', 'reason', 'status', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'staffUid', 'staffName', 'department', 'leaveType', 'startDate',
+          'endDate', 'days', 'reason', 'status', 'approverName', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.staffUid) &&
+        isNonEmptyString(data.staffName, 120) &&
+        isNonEmptyString(data.department, 80) &&
+        isNonEmptyString(data.leaveType, 40) &&
+        isNonEmptyString(data.startDate, 20) &&
+        isNonEmptyString(data.endDate, 20) &&
+        data.days is number && data.days >= 1 && data.days <= 60 &&
+        isNonEmptyString(data.reason, 500) &&
+        data.status in ['pending', 'approved', 'rejected'] &&
+        (!('approverName' in data) || isOptionalString(data.approverName, 120)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAssetItem(data) {
+      return data.keys().hasAll([
+          'assetCode', 'name', 'category', 'departmentOwner', 'totalQuantity',
+          'availableQuantity', 'unit', 'condition', 'location',
+          'createdByUid', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'assetCode', 'name', 'category', 'departmentOwner', 'totalQuantity',
+          'availableQuantity', 'unit', 'condition', 'location',
+          'createdByUid', 'createdAt', 'updatedAt'
+        ]) &&
+        isNonEmptyString(data.assetCode, 40) &&
+        isNonEmptyString(data.name, 160) &&
+        isNonEmptyString(data.category, 64) &&
+        isNonEmptyString(data.departmentOwner, 80) &&
+        data.totalQuantity is number && data.totalQuantity >= 0 &&
+        data.availableQuantity is number && data.availableQuantity >= 0 &&
+        data.availableQuantity <= data.totalQuantity &&
+        isNonEmptyString(data.unit, 32) &&
+        isNonEmptyString(data.condition, 40) &&
+        isNonEmptyString(data.location, 140) &&
+        isValidId(data.createdByUid) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAssetTransaction(data) {
+      return data.keys().hasAll([
+          'assetId', 'assetName', 'action', 'quantity', 'officerUid',
+          'officerName', 'department', 'note', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'assetId', 'assetName', 'action', 'quantity', 'officerUid',
+          'officerName', 'department', 'note', 'createdAt'
+        ]) &&
+        isValidId(data.assetId) &&
+        isNonEmptyString(data.assetName, 160) &&
+        data.action in ['เบิกจ่าย', 'รับคืน', 'ส่งซ่อม', 'เพิ่มสต็อก'] &&
+        data.quantity is number && data.quantity >= 1 && data.quantity <= 10000 &&
+        isValidId(data.officerUid) &&
+        isNonEmptyString(data.officerName, 120) &&
+        isNonEmptyString(data.department, 80) &&
+        isNonEmptyString(data.note, 400) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidMeetingRoom(data) {
+      return data.keys().hasAll(['name', 'floor', 'capacity', 'equipment']) &&
+        data.keys().hasOnly(['name', 'floor', 'capacity', 'equipment']) &&
+        isNonEmptyString(data.name, 140) &&
+        isNonEmptyString(data.floor, 80) &&
+        data.capacity is number && data.capacity >= 1 && data.capacity <= 500 &&
+        isNonEmptyString(data.equipment, 240);
+    }
+
+    function isValidMeetingBooking(data) {
+      return data.keys().hasAll([
+          'roomId', 'roomName', 'title', 'department', 'organizerName',
+          'organizerUid', 'date', 'startTime', 'endTime', 'attendeesCount',
+          'status', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'roomId', 'roomName', 'title', 'department', 'organizerName',
+          'organizerUid', 'date', 'startTime', 'endTime', 'attendeesCount',
+          'agenda', 'status', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.roomId) &&
+        isNonEmptyString(data.roomName, 140) &&
+        isNonEmptyString(data.title, 200) &&
+        isNonEmptyString(data.department, 80) &&
+        isNonEmptyString(data.organizerName, 120) &&
+        isValidId(data.organizerUid) &&
+        isNonEmptyString(data.date, 20) &&
+        isNonEmptyString(data.startTime, 10) &&
+        isNonEmptyString(data.endTime, 10) &&
+        data.attendeesCount is number && data.attendeesCount >= 1 && data.attendeesCount <= 500 &&
+        (!('agenda' in data) || isOptionalString(data.agenda, 1000)) &&
+        data.status in ['confirmed', 'cancelled'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidMissionNotification(data) {
+      return data.keys().hasAll([
+          'title', 'message', 'severity', 'category',
+          'targetDepartment', 'senderUid', 'readBy', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'title', 'message', 'severity', 'category',
+          'targetDepartment', 'senderUid', 'readBy', 'createdAt'
+        ]) &&
+        isNonEmptyString(data.title, 180) &&
+        isNonEmptyString(data.message, 500) &&
+        data.severity in ['info', 'warning', 'urgent'] &&
+        isNonEmptyString(data.category, 50) &&
+        isNonEmptyString(data.targetDepartment, 80) &&
+        isValidId(data.senderUid) &&
+        data.readBy is list && data.readBy.size() <= 100 &&
+        (data.readBy.size() == 0 || data.readBy[0] is string) &&
+        data.createdAt is timestamp;
+    }
+
+    // ==========================================
+    // Collection Match Rules
+    // ==========================================
+
+    // Startup connectivity check document
+    match /test/connection {
+      allow get: if true;
+    }
+
+    // Admin privilege markers
+    match /admins/{uid} {
+      allow get: if isOwner(uid) || isAdmin();
+      allow create, update: if isAdmin() && isValidId(uid) && isValidAdminMarker(incoming());
+      allow delete: if isAdmin() && isValidId(uid);
+    }
+
+    // Staff Private PII (strictly owner or admin)
+    match /staff/{uid} {
+      allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(uid) &&
+        isValidStaffPrivate(incoming(), uid) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time && (
+          isAdmin() || (
+            isOwner(uid) &&
+            incoming().gmail == request.auth.token.email &&
+            incoming().role == 'officer'
+          )
+        );
+      allow update: if isValidId(uid) &&
+        isValidStaffPrivate(incoming(), uid) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() || (
+            isOwner(uid) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['phone', 'updatedAt'])
+          )
+        );
+      allow delete: if isAdmin() && isValidId(uid);
+    }
+
+    // Staff Public Directory (Non-PII org chart & leave balances)
+    match /staff_public/{uid} {
+      allow get: if isValidId(uid) && isStaff();
+      allow list: if isStaff();
+      allow create: if isValidId(uid) &&
+        isValidStaffPublic(incoming(), uid) &&
+        incoming().updatedAt == request.time && (
+          isAdmin() || (
+            isOwner(uid) &&
+            incoming().role == 'officer' &&
+            incoming().leaveQuotaAnnual == 15 &&
+            incoming().leaveUsedAnnual == 0 &&
+            incoming().leaveQuotaPersonal == 10 &&
+            incoming().leaveUsedPersonal == 0
+          )
+        );
+      allow update: if isValidId(uid) &&
+        isValidStaffPublic(incoming(), uid) &&
+        incoming().uid == existing().uid &&
+        incoming().updatedAt == request.time && (
+          isAdmin() || (
+            isStaff() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['leaveUsedAnnual', 'leaveUsedPersonal', 'status', 'updatedAt'])
+          )
+        );
+      allow delete: if isAdmin() && isValidId(uid);
+    }
+
+    // Private Citizen Complaints (reporter contact PII: staff read, public create)
+    match /complaints/{complaintId} {
+      allow get: if isValidId(complaintId) && isStaff();
+      allow list: if isStaff();
+      allow create: if isValidId(complaintId) &&
+        isValidComplaintPrivate(incoming()) &&
+        incoming().status == 'received' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(complaintId) &&
+        isStaff() &&
+        isValidComplaintPrivate(incoming()) &&
+        incoming().trackingCode == existing().trackingCode &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() || (
+            existing().status != 'resolved' &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'assignedDepartment', 'assignedOfficer', 'resolutionNote', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isAdmin() && isValidId(complaintId);
+    }
+
+    // Public Real-Time Complaint Tracking (Non-PII)
+    match /complaint_tracking/{complaintId} {
+      allow get: if isValidId(complaintId);
+      allow list: if true;
+      allow create: if isValidId(complaintId) &&
+        isValidComplaintTracking(incoming()) &&
+        incoming().status == 'received' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(complaintId) &&
+        isStaff() &&
+        isValidComplaintTracking(incoming()) &&
+        incoming().trackingCode == existing().trackingCode &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() || (
+            existing().status != 'resolved' &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'assignedDepartment', 'assignedOfficer', 'resolutionNote', 'timeline', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isAdmin() && isValidId(complaintId);
+    }
+
+    // Online Tax & Fee Records
+    match /taxes/{taxId} {
+      allow get: if isValidId(taxId);
+      allow list: if true;
+      allow create: if isValidId(taxId) &&
+        isValidTaxRecord(incoming()) &&
+        incoming().status == 'pending' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(taxId) &&
+        isValidTaxRecord(incoming()) &&
+        incoming().referenceNo == existing().referenceNo &&
+        incoming().amount == existing().amount &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() || (
+            existing().status == 'pending' &&
+            incoming().status == 'paid' &&
+            incoming().paidAt == request.time &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'paidAt', 'receiptNo', 'paymentChannel', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isAdmin() && isValidId(taxId);
+    }
+
+    // Public News & Community Activities
+    match /news/{newsId} {
+      allow get: if isValidId(newsId);
+      allow list: if true;
+      allow create: if isValidId(newsId) &&
+        isStaff() &&
+        isValidNewsArticle(incoming()) &&
+        incoming().authorUid == request.auth.uid &&
+        incoming().createdAt == request.time;
+      allow update: if isValidId(newsId) &&
+        isStaff() &&
+        isValidNewsArticle(incoming()) &&
+        incoming().authorUid == existing().authorUid &&
+        incoming().createdAt == existing().createdAt && (
+          isAdmin() ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['title', 'summary', 'content', 'category', 'pinned'])
+        );
+      allow delete: if isAdmin() && isValidId(newsId);
+    }
+
+    // Internal Municipal Tasks
+    match /tasks/{taskId} {
+      allow get: if isValidId(taskId) && isStaff();
+      allow list: if isStaff();
+      allow create: if isValidId(taskId) &&
+        isStaff() &&
+        isValidInternalTask(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(taskId) &&
+        isStaff() &&
+        isValidInternalTask(incoming()) &&
+        incoming().code == existing().code &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'progress', 'updatedAt'])
+        );
+      allow delete: if isAdmin() && isValidId(taskId);
+    }
+
+    // Electronic Documents & Online Approvals
+    match /documents/{docId} {
+      allow get: if isValidId(docId) && isStaff();
+      allow list: if isStaff();
+      allow create: if isValidId(docId) &&
+        isStaff() &&
+        isValidApprovalDocument(incoming()) &&
+        incoming().requesterUid == request.auth.uid &&
+        incoming().status == 'pending' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(docId) &&
+        isStaff() &&
+        isValidApprovalDocument(incoming()) &&
+        incoming().docNumber == existing().docNumber &&
+        incoming().requesterUid == existing().requesterUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() || (
+            existing().status in ['pending', 'returned'] &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'approverName', 'approverComment', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isAdmin() && isValidId(docId);
+    }
+
+    // Staff Online Leave Requests
+    match /leaves/{leaveId} {
+      allow get: if isValidId(leaveId) && isStaff();
+      allow list: if isStaff();
+      allow create: if isValidId(leaveId) &&
+        isStaff() &&
+        isValidLeaveRequest(incoming()) &&
+        incoming().staffUid == request.auth.uid &&
+        incoming().status == 'pending' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(leaveId) &&
+        isStaff() &&
+        isValidLeaveRequest(incoming()) &&
+        incoming().staffUid == existing().staffUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() || (
+            existing().status == 'pending' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'approverName', 'updatedAt'])
+          )
+        );
+      allow delete: if isAdmin() && isValidId(leaveId);
+    }
+
+    // Municipal Assets & Office Supplies
+    match /assets/{assetId} {
+      allow get: if isValidId(assetId) && isStaff();
+      allow list: if isStaff();
+      allow create: if isValidId(assetId) &&
+        isStaff() &&
+        isValidAssetItem(incoming()) &&
+        incoming().createdByUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(assetId) &&
+        isStaff() &&
+        isValidAssetItem(incoming()) &&
+        incoming().assetCode == existing().assetCode &&
+        incoming().createdByUid == existing().createdByUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'totalQuantity', 'availableQuantity', 'condition', 'updatedAt'
+          ])
+        );
+      allow delete: if isAdmin() && isValidId(assetId);
+    }
+
+    // Immutable Asset Transaction Audit Ledger
+    match /asset_transactions/{txId} {
+      allow get: if isValidId(txId) && isStaff();
+      allow list: if isStaff();
+      allow create: if isValidId(txId) &&
+        isStaff() &&
+        isValidAssetTransaction(incoming()) &&
+        incoming().officerUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        existsAfter(/databases/$(database)/documents/assets/$(incoming().assetId));
+      allow update, delete: if false;
+    }
+
+    // Meeting Rooms Catalog
+    match /meeting_rooms/{roomId} {
+      allow get: if isValidId(roomId) && isStaff();
+      allow list: if isStaff();
+      allow create, update: if isValidId(roomId) && isStaff() && isValidMeetingRoom(incoming());
+      allow delete: if isAdmin() && isValidId(roomId);
+    }
+
+    // Meeting Room Reservations
+    match /meetings/{bookingId} {
+      allow get: if isValidId(bookingId) && isStaff();
+      allow list: if isStaff();
+      allow create: if isValidId(bookingId) &&
+        isStaff() &&
+        isValidMeetingBooking(incoming()) &&
+        incoming().organizerUid == request.auth.uid &&
+        incoming().status == 'confirmed' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        exists(/databases/$(database)/documents/meeting_rooms/$(incoming().roomId));
+      allow update: if isValidId(bookingId) &&
+        isStaff() &&
+        isValidMeetingBooking(incoming()) &&
+        incoming().roomId == existing().roomId &&
+        incoming().organizerUid == existing().organizerUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() || (
+            existing().status == 'confirmed' &&
+            incoming().status == 'cancelled' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          )
+        );
+      allow delete: if isAdmin() && isValidId(bookingId);
+    }
+
+    // Real-time Mission Notifications
+    match /notifications/{notificationId} {
+      allow get: if isValidId(notificationId) && isStaff();
+      allow list: if isStaff();
+      allow create: if isValidId(notificationId) &&
+        isValidMissionNotification(incoming()) &&
+        incoming().createdAt == request.time && (
+          isStaff() || (
+            incoming().category == 'ร้องเรียน' &&
+            incoming().senderUid == 'citizen-portal'
+          )
+        );
+      allow update: if isValidId(notificationId) &&
+        isStaff() &&
+        isValidMissionNotification(incoming()) &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['readBy']);
+      allow delete: if isAdmin() && isValidId(notificationId);
+    }
+  }
+}
