@@ -3,15 +3,20 @@ import {
   AlertTriangle,
   ArrowRight,
   Building2,
+  Check,
   CheckCircle2,
   Clock,
+  Copy,
   CreditCard,
+  Edit3,
   FileText,
   Landmark,
+  Mail,
   MapPin,
   Megaphone,
-  Newspaper,
+  MessageSquare,
   Phone,
+  PhoneCall,
   Printer,
   QrCode,
   Search,
@@ -20,35 +25,38 @@ import {
   UserCheck,
   X,
 } from 'lucide-react';
+import heroCivicCenterImg from '../assets/images/hero_takhli_civic_center_1795879128986.jpg';
 import { OfficialLogo } from './OfficialLogo';
 import { PWAInstallButton } from './PWAInstallButton';
-import { formatBaht, formatThaiDate, formatThaiDateTime, TAKHLI_VILLAGES } from '../lib/api';
+import { formatBaht, formatThaiDateTime, TAKHLI_VILLAGES } from '../lib/api';
+import { formatAppError } from '../lib/firebase';
 import {
   createTaxAssessment,
+  DEFAULT_CITIZEN_PORTAL_CONFIG,
   payTaxOnline,
   submitCitizenComplaint,
+  subscribeCitizenPortalConfig,
   subscribePublicComplaints,
-  subscribePublicNews,
   subscribePublicTaxes,
 } from '../lib/firestoreService';
 import type {
+  CitizenPortalConfig,
   Complaint,
   ComplaintCategory,
   ComplaintStatus,
   ComplaintUrgency,
-  NewsArticle,
-  NewsCategory,
   StaffMember,
   TaxCategory,
   TaxRecord,
 } from '../types';
 
-type CitizenTab = 'complaint' | 'tax' | 'track' | 'news';
+type CitizenTab = 'complaint' | 'tax' | 'track' | 'contact';
 
 interface CitizenPortalProps {
   currentStaff: StaffMember | null;
   onOpenStaffLogin: () => void;
   onEnterStaffWorkspace: () => void;
+  onOpenCitizenEditor?: () => void;
 }
 
 const COMPLAINT_CATEGORIES: { value: ComplaintCategory; label: string; hint: string }[] = [
@@ -73,8 +81,23 @@ const URGENCY_LABEL: Record<ComplaintUrgency, string> = {
   emergency: 'ฉุกเฉิน/สาธารณภัย',
 };
 
-function PromptPayQrGraphic({ refCode, amount }: { refCode: string; amount: number }) {
-  const seed = `${refCode}-${amount}`;
+function toTelHref(phone: string): string {
+  const digits = phone.replace(/\D/g, '');
+  return digits ? `tel:${digits}` : 'tel:056261100';
+}
+
+function PromptPayQrGraphic({
+  refCode,
+  amount,
+  accountName,
+  promptPayNumber,
+}: {
+  refCode: string;
+  amount: number;
+  accountName: string;
+  promptPayNumber: string;
+}) {
+  const seed = `${refCode}-${amount}-${promptPayNumber}`;
   const cells = Array.from({ length: 121 }, (_, idx) => {
     const r = Math.floor(idx / 11);
     const c = idx % 11;
@@ -86,8 +109,11 @@ function PromptPayQrGraphic({ refCode, amount }: { refCode: string; amount: numb
 
   return (
     <div className="inline-flex flex-col items-center p-4 bg-white border border-slate-200 rounded-xl">
-      <div className="text-xs font-semibold text-[#0F294A] mb-2">
-        PromptPay · องค์การบริหารส่วนตำบลตาคลี
+      <div className="text-xs font-semibold text-[#0F294A] mb-1">
+        PromptPay · {accountName}
+      </div>
+      <div className="text-[11px] font-mono text-slate-500 mb-2 tabular-nums">
+        เลขที่บัญชี / PromptPay ID: {promptPayNumber}
       </div>
       <div className="grid grid-cols-11 gap-0.5 p-2 bg-white border border-slate-300 rounded-lg">
         {cells.map((filled, i) => (
@@ -105,14 +131,21 @@ export function CitizenPortal({
   currentStaff,
   onOpenStaffLogin,
   onEnterStaffWorkspace,
+  onOpenCitizenEditor,
 }: CitizenPortalProps) {
   const [activeTab, setActiveTab] = useState<CitizenTab>('complaint');
   const [heroImgFailed, setHeroImgFailed] = useState(false);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   // Live Firestore streams
+  const [portalConfig, setPortalConfig] = useState<CitizenPortalConfig>(DEFAULT_CITIZEN_PORTAL_CONFIG);
   const [allComplaints, setAllComplaints] = useState<Complaint[]>([]);
   const [allTaxes, setAllTaxes] = useState<TaxRecord[]>([]);
-  const [allNews, setAllNews] = useState<NewsArticle[]>([]);
+
+  const isAdminSignedIn = Boolean(
+    currentStaff &&
+      (currentStaff.role === 'executive' || currentStaff.gmail.toLowerCase() === 'takhlisao@gmail.com')
+  );
 
   // Complaint form state
   const [cmpCategory, setCmpCategory] = useState<ComplaintCategory>('ไฟฟ้าส่องสว่าง');
@@ -142,20 +175,18 @@ export function CitizenPortal({
   const [assessCategory, setAssessCategory] = useState<TaxCategory>('ภาษีที่ดินและสิ่งปลูกสร้าง');
   const [assessAmount, setAssessAmount] = useState('1200');
   const [taxFeedback, setTaxFeedback] = useState<string | null>(null);
-
-  // News state
-  const [newsQuery, setNewsQuery] = useState('');
-  const [newsCategory, setNewsCategory] = useState<'ทั้งหมด' | NewsCategory>('ทั้งหมด');
-  const [readingNews, setReadingNews] = useState<NewsArticle | null>(null);
+  const [payingLoading, setPayingLoading] = useState(false);
+  const [payModalError, setPayModalError] = useState<string | null>(null);
+  const [assessLoading, setAssessLoading] = useState(false);
 
   useEffect(() => {
+    const unsubCfg = subscribeCitizenPortalConfig(setPortalConfig);
     const unsubCmp = subscribePublicComplaints(setAllComplaints);
     const unsubTax = subscribePublicTaxes(setAllTaxes);
-    const unsubNews = subscribePublicNews(setAllNews);
     return () => {
+      unsubCfg();
       unsubCmp();
       unsubTax();
-      unsubNews();
     };
   }, []);
 
@@ -203,20 +234,6 @@ export function CitizenPortal({
     });
   }, [allTaxes, taxQuery]);
 
-  const newsList = useMemo(() => {
-    const q = newsQuery.trim().toLowerCase();
-    return allNews.filter((n) => {
-      const matchCat = newsCategory === 'ทั้งหมด' || n.category === newsCategory;
-      const matchText =
-        !q ||
-        n.title.toLowerCase().includes(q) ||
-        n.summary.toLowerCase().includes(q) ||
-        n.content.toLowerCase().includes(q) ||
-        n.department.toLowerCase().includes(q);
-      return matchCat && matchText;
-    });
-  }, [allNews, newsQuery, newsCategory]);
-
   async function handleSubmitComplaint(e: React.FormEvent) {
     e.preventDefault();
     setCmpSubmitting(true);
@@ -240,25 +257,33 @@ export function CitizenPortal({
       setCmpName('');
       setCmpPhone('');
     } catch (err) {
-      setCmpError(err instanceof Error ? err.message : 'ไม่สามารถส่งเรื่องร้องเรียนได้');
+      setCmpError(formatAppError(err, 'ไม่สามารถส่งเรื่องร้องเรียนได้'));
     } finally {
       setCmpSubmitting(false);
     }
   }
 
   async function handleConfirmPayment(tax: TaxRecord) {
+    setPayingLoading(true);
+    setPayModalError(null);
+    setTaxFeedback(null);
     try {
       const paid = await payTaxOnline(tax, stats.paidTaxesCount);
       setPayingTax(null);
       setReceiptTax(paid);
     } catch (err) {
-      setTaxFeedback(err instanceof Error ? err.message : 'ชำระเงินไม่สำเร็จ');
+      const msg = formatAppError(err, 'ชำระเงินไม่สำเร็จ');
+      setPayModalError(msg);
+      setTaxFeedback(msg);
+    } finally {
+      setPayingLoading(false);
     }
   }
 
   async function handleCreateAssessment(e: React.FormEvent) {
     e.preventDefault();
     setTaxFeedback(null);
+    setAssessLoading(true);
     try {
       const created = await createTaxAssessment({
         taxpayerName: assessName,
@@ -272,9 +297,12 @@ export function CitizenPortal({
       setAssessName('');
       setAssessCitizenId('');
       setAssessAddress('');
+      setPayModalError(null);
       setPayingTax(created);
     } catch (err) {
-      setTaxFeedback(err instanceof Error ? err.message : 'บันทึกการประเมินไม่สำเร็จ');
+      setTaxFeedback(formatAppError(err, 'บันทึกการประเมินไม่สำเร็จ'));
+    } finally {
+      setAssessLoading(false);
     }
   }
 
@@ -284,17 +312,21 @@ export function CitizenPortal({
     if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
   }
 
-  const featuredNews = useMemo(() => newsList.find((n) => n.pinned) ?? newsList[0] ?? null, [newsList]);
-  const secondaryNews = useMemo(
-    () => newsList.filter((n) => n.id !== featuredNews?.id),
-    [newsList, featuredNews]
-  );
+  async function copyText(key: string, value: string) {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedKey(key);
+      setTimeout(() => setCopiedKey((curr) => (curr === key ? null : curr)), 2200);
+    } catch {
+      // Clipboard fallback ignored quietly
+    }
+  }
 
   return (
-    <div className="min-h-screen bg-white text-slate-900 flex flex-col">
-      {/* Top Bar Contract: 3 zones, 1 row, single-line controls */}
+    <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col pb-20 lg:pb-0">
+      {/* Top Bar */}
       <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-sm border-b border-slate-200 no-print">
-        <div className="max-w-7xl mx-auto px-4 sm:px-8 h-16 flex items-center justify-between gap-8">
+        <div className="max-w-7xl mx-auto px-4 sm:px-8 h-16 flex items-center justify-between gap-4 sm:gap-8">
           <a
             href="#top"
             onClick={(e) => {
@@ -304,12 +336,17 @@ export function CitizenPortal({
             className="flex items-center gap-3 whitespace-nowrap shrink-0"
           >
             <OfficialLogo size="sm" />
-            <span className="text-lg font-bold tracking-tight text-[#0F294A] whitespace-nowrap shrink-0">
-              อบต.ตาคลี
-            </span>
+            <div className="leading-tight">
+              <div className="text-base sm:text-lg font-bold tracking-tight text-[#0F294A]">
+                {portalConfig.organizationName}
+              </div>
+              <div className="text-[11px] text-slate-500 hidden sm:block">
+                ศูนย์บริการประชาชนเบ็ดเสร็จ
+              </div>
+            </div>
           </a>
 
-          <nav className="hidden lg:flex items-center gap-7 text-sm font-medium text-slate-600">
+          <nav className="hidden lg:flex items-center gap-6 text-sm font-medium text-slate-600">
             <button
               type="button"
               onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })}
@@ -322,53 +359,60 @@ export function CitizenPortal({
               onClick={() => jumpToSection('complaint')}
               className={`hover:text-[#0F294A] transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 activeTab === 'complaint'
-                  ? 'text-[#0F294A] underline underline-offset-8 decoration-[#C59B27] decoration-2'
+                  ? 'text-[#0F294A] font-semibold underline underline-offset-8 decoration-[#C59B27] decoration-2'
                   : ''
               }`}
             >
-              แจ้งเหตุร้องเรียน
+              แจ้งร้องเรียน
             </button>
             <button
               type="button"
               onClick={() => jumpToSection('tax')}
               className={`hover:text-[#0F294A] transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 activeTab === 'tax'
-                  ? 'text-[#0F294A] underline underline-offset-8 decoration-[#C59B27] decoration-2'
+                  ? 'text-[#0F294A] font-semibold underline underline-offset-8 decoration-[#C59B27] decoration-2'
                   : ''
               }`}
             >
-              ชำระภาษีออนไลน์
+              ชำระภาษีและค่าธรรมเนียม
             </button>
             <button
               type="button"
               onClick={() => jumpToSection('track')}
               className={`hover:text-[#0F294A] transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 activeTab === 'track'
-                  ? 'text-[#0F294A] underline underline-offset-8 decoration-[#C59B27] decoration-2'
+                  ? 'text-[#0F294A] font-semibold underline underline-offset-8 decoration-[#C59B27] decoration-2'
                   : ''
               }`}
             >
-              ติดตามสถานะ
+              ติดตามสถานะคำร้อง
             </button>
             <button
               type="button"
-              onClick={() => jumpToSection('news')}
+              onClick={() => jumpToSection('contact')}
               className={`hover:text-[#0F294A] transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                activeTab === 'news'
-                  ? 'text-[#0F294A] underline underline-offset-8 decoration-[#C59B27] decoration-2'
+                activeTab === 'contact'
+                  ? 'text-[#0F294A] font-semibold underline underline-offset-8 decoration-[#C59B27] decoration-2'
                   : ''
               }`}
             >
-              ข่าวสารประชาสัมพันธ์
+              ติดต่อเจ้าหน้าที่
             </button>
           </nav>
 
-          <div className="shrink-0">
+          <div className="shrink-0 flex items-center gap-2">
+            <a
+              href={toTelHref(portalConfig.emergencyPhone)}
+              className="hidden sm:inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-[#0F294A] bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap"
+            >
+              <PhoneCall className="w-3.5 h-3.5 text-[#9E7B16]" />
+              <span className="tabular-nums">สายด่วน {portalConfig.emergencyPhone}</span>
+            </a>
             {currentStaff ? (
               <button
                 type="button"
                 onClick={onEnterStaffWorkspace}
-                className="px-4 py-2 bg-[#0F294A] hover:bg-[#163A66] text-white text-sm font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                className="min-h-[44px] px-4 py-2 bg-[#0F294A] hover:bg-[#163A66] text-white text-xs sm:text-sm font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
                 ศูนย์งานเจ้าหน้าที่
               </button>
@@ -376,9 +420,9 @@ export function CitizenPortal({
               <button
                 type="button"
                 onClick={onOpenStaffLogin}
-                className="px-4 py-2 bg-[#0F294A] hover:bg-[#163A66] text-white text-sm font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                className="min-h-[44px] px-4 py-2 bg-[#0F294A] hover:bg-[#163A66] text-white text-xs sm:text-sm font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
-                เข้าสู่ระบบเจ้าหน้าที่
+                เข้าสู่ระบบพนักงาน / Admin
               </button>
             )}
           </div>
@@ -386,61 +430,137 @@ export function CitizenPortal({
       </header>
 
       <main id="top" className="flex-1 no-print">
-        {/* Hero Section */}
-        <section className="bg-slate-50 border-b border-slate-200">
-          <div className="max-w-7xl mx-auto px-4 sm:px-8 py-10 lg:py-14">
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-stretch">
-              <div className="lg:col-span-7 flex flex-col justify-between bg-white border border-slate-200 rounded-2xl p-8 lg:p-10">
+        {portalConfig.announcementEnabled && portalConfig.announcementText.trim().length > 0 && (
+          <div className="bg-[#C59B27] text-[#091B33] border-b border-[#9E7B16]">
+            <div className="max-w-7xl mx-auto px-4 sm:px-8 py-2.5 flex items-center gap-2.5 text-xs sm:text-sm font-bold">
+              <Megaphone className="w-4 h-4 shrink-0" />
+              <span>{portalConfig.announcementText}</span>
+            </div>
+          </div>
+        )}
+
+        {/* Hero Banner + Direct Citizen Action Cards */}
+        <section className="bg-[#0F294A] text-white border-b-4 border-[#C59B27]">
+          <div className="max-w-7xl mx-auto px-4 sm:px-8 py-8 lg:py-12">
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-8 items-stretch">
+              <div className="lg:col-span-7 flex flex-col justify-between">
                 <div>
-                  <div className="flex items-center gap-3 text-xs font-medium text-slate-500">
-                    <span>องค์การบริหารส่วนตำบลตาคลี</span>
+                  <div className="inline-flex items-center gap-2 text-xs font-semibold text-[#D8B44B] tracking-wide">
+                    <span>{portalConfig.organizationName}</span>
                     <span aria-hidden="true">·</span>
-                    <span>อำเภอตาคลี จังหวัดนครสวรรค์</span>
+                    <span>{portalConfig.locationSubtitle}</span>
                   </div>
 
-                  <h1 className="mt-4 text-3xl sm:text-4xl lg:text-[2.6rem] font-bold tracking-tight text-[#0F294A] leading-tight text-balance">
-                    ศูนย์บริการประชาชนเบ็ดเสร็จ องค์การบริหารส่วนตำบลตาคลี
+                  <h1 className="mt-3 text-2xl sm:text-4xl font-bold tracking-tight text-white leading-snug text-balance">
+                    {portalConfig.heroTitle}
                   </h1>
 
-                  <p className="mt-4 text-base text-slate-600 leading-relaxed max-w-2xl">
-                    รวมทุกบริการสาธารณะไว้ในจุดเดียวสำหรับประชาชนโดยไม่ต้องลงทะเบียน แจ้งเหตุสาธารณภัย
-                    ความเสียหายของถนน ไฟฟ้าส่องสว่าง ชำระภาษีและค่าธรรมเนียมออนไลน์ พร้อมติดตามผลการดำเนินงานแบบเรียลไทม์
+                  <p className="mt-3 text-sm sm:text-base text-slate-200 leading-relaxed max-w-2xl">
+                    {portalConfig.heroSubtitle}
                   </p>
                 </div>
 
-                <div className="mt-8 pt-6 border-t border-slate-200 flex flex-wrap items-center gap-3">
+                {/* 3 Big Citizen Shortcut Cards */}
+                <div className="mt-6 grid grid-cols-1 sm:grid-cols-3 gap-3">
                   <button
                     type="button"
                     onClick={() => jumpToSection('complaint')}
-                    className="inline-flex items-center gap-2 px-5 py-3 bg-[#0F294A] hover:bg-[#163A66] text-white text-sm font-semibold rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+                    className={`min-h-[84px] text-left p-4 rounded-xl border transition-colors cursor-pointer flex flex-col justify-between ${
+                      activeTab === 'complaint'
+                        ? 'bg-white text-[#0F294A] border-[#C59B27]'
+                        : 'bg-[#163A66] hover:bg-[#1E4E8C] text-white border-white/15'
+                    }`}
                   >
-                    <Megaphone className="w-4 h-4 text-[#D8B44B]" />
-                    <span>แจ้งเหตุร้องเรียนออนไลน์</span>
+                    <div className="flex items-center justify-between">
+                      <Megaphone
+                        className={`w-5 h-5 ${activeTab === 'complaint' ? 'text-[#9E7B16]' : 'text-[#D8B44B]'}`}
+                      />
+                      <ArrowRight className="w-4 h-4 opacity-70" />
+                    </div>
+                    <div className="mt-2">
+                      <div className="text-sm font-bold">1. แจ้งเรื่องร้องเรียน</div>
+                      <div
+                        className={`text-xs mt-0.5 ${
+                          activeTab === 'complaint' ? 'text-slate-600' : 'text-slate-300'
+                        }`}
+                      >
+                        ส่งถึงกองที่รับผิดชอบทันที
+                      </div>
+                    </div>
                   </button>
+
                   <button
                     type="button"
                     onClick={() => jumpToSection('tax')}
-                    className="inline-flex items-center gap-2 px-5 py-3 bg-white hover:bg-slate-50 text-[#0F294A] border border-slate-300 text-sm font-semibold rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+                    className={`min-h-[84px] text-left p-4 rounded-xl border transition-colors cursor-pointer flex flex-col justify-between ${
+                      activeTab === 'tax'
+                        ? 'bg-white text-[#0F294A] border-[#C59B27]'
+                        : 'bg-[#163A66] hover:bg-[#1E4E8C] text-white border-white/15'
+                    }`}
                   >
-                    <CreditCard className="w-4 h-4 text-[#9E7B16]" />
-                    <span>ชำระภาษีและค่าธรรมเนียม</span>
+                    <div className="flex items-center justify-between">
+                      <CreditCard
+                        className={`w-5 h-5 ${activeTab === 'tax' ? 'text-[#9E7B16]' : 'text-[#D8B44B]'}`}
+                      />
+                      <ArrowRight className="w-4 h-4 opacity-70" />
+                    </div>
+                    <div className="mt-2">
+                      <div className="text-sm font-bold">2. ชำระภาษี / ค่าธรรมเนียม</div>
+                      <div
+                        className={`text-xs mt-0.5 ${
+                          activeTab === 'tax' ? 'text-slate-600' : 'text-slate-300'
+                        }`}
+                      >
+                        สแกน PromptPay รับใบเสร็จทันที
+                      </div>
+                    </div>
                   </button>
-                  <PWAInstallButton variant="light" />
+
                   <button
                     type="button"
                     onClick={() => jumpToSection('track')}
-                    className="inline-flex items-center gap-1.5 px-4 py-3 text-sm font-medium text-slate-700 hover:text-[#0F294A] whitespace-nowrap cursor-pointer"
+                    className={`min-h-[84px] text-left p-4 rounded-xl border transition-colors cursor-pointer flex flex-col justify-between ${
+                      activeTab === 'track'
+                        ? 'bg-white text-[#0F294A] border-[#C59B27]'
+                        : 'bg-[#163A66] hover:bg-[#1E4E8C] text-white border-white/15'
+                    }`}
                   >
-                    <span>ติดตามสถานะเรื่องร้องเรียน</span>
-                    <ArrowRight className="w-4 h-4" />
+                    <div className="flex items-center justify-between">
+                      <Search
+                        className={`w-5 h-5 ${activeTab === 'track' ? 'text-[#9E7B16]' : 'text-[#D8B44B]'}`}
+                      />
+                      <ArrowRight className="w-4 h-4 opacity-70" />
+                    </div>
+                    <div className="mt-2">
+                      <div className="text-sm font-bold">3. ติดตามสถานะคำร้อง</div>
+                      <div
+                        className={`text-xs mt-0.5 ${
+                          activeTab === 'track' ? 'text-slate-600' : 'text-slate-300'
+                        }`}
+                      >
+                        เช็กความคืบหน้าเรียลไทม์
+                      </div>
+                    </div>
                   </button>
+                </div>
+
+                <div className="mt-4 flex flex-wrap items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={() => jumpToSection('contact')}
+                    className="min-h-[44px] inline-flex items-center gap-2 px-4 py-2 bg-[#C59B27] hover:bg-[#D8B44B] text-[#091B33] text-sm font-bold rounded-lg transition-colors cursor-pointer"
+                  >
+                    <Phone className="w-4 h-4" />
+                    <span>ช่องทางติดต่อเจ้าหน้าที่ทุกกอง</span>
+                  </button>
+                  <PWAInstallButton variant="dark" />
                 </div>
               </div>
 
-              <div className="lg:col-span-5 relative rounded-2xl overflow-hidden border border-slate-200 bg-[#0F294A] min-h-[280px]">
+              <div className="lg:col-span-5 relative rounded-2xl overflow-hidden border border-white/20 bg-[#091B33] min-h-[220px] sm:min-h-[270px]">
                 {!heroImgFailed ? (
                   <img
-                    src="/src/assets/images/hero_takhli_civic_center_1795879128986.jpg"
+                    src={heroCivicCenterImg}
                     alt="อาคารสำนักงานองค์การบริหารส่วนตำบลตาคลี จังหวัดนครสวรรค์"
                     referrerPolicy="no-referrer"
                     onError={() => setHeroImgFailed(true)}
@@ -451,127 +571,137 @@ export function CitizenPortal({
                     <Building2 className="w-20 h-20 text-[#D8B44B]" />
                   </div>
                 )}
-                <div className="absolute inset-0 bg-gradient-to-t from-[#091B33]/85 via-[#091B33]/25 to-transparent" />
-                <div className="absolute bottom-0 inset-x-0 p-6 flex items-end justify-between gap-4">
+                <div className="absolute inset-0 bg-gradient-to-t from-[#091B33]/90 via-[#091B33]/25 to-transparent" />
+                <div className="absolute bottom-0 inset-x-0 p-5 flex items-end justify-between gap-4">
                   <div className="text-white">
-                    <div className="text-xs font-medium text-[#D8B44B]">
-                      One-Stop Civic Service Center
+                    <div className="text-xs font-semibold text-[#D8B44B]">
+                      {portalConfig.heroBadgeText}
                     </div>
-                    <div className="text-base font-semibold mt-0.5">
-                      ให้บริการประชาชน 24 หมู่บ้าน ตลอด 24 ชั่วโมง
+                    <div className="text-sm sm:text-base font-bold mt-0.5">
+                      {portalConfig.heroSubCaption}
                     </div>
                   </div>
-                  <OfficialLogo size="lg" className="hidden sm:block" />
+                  <OfficialLogo size="md" className="hidden sm:block" />
                 </div>
               </div>
             </div>
 
-            {/* 4-Column Operational Strip Below Hero */}
-            <div className="mt-6 grid grid-cols-2 lg:grid-cols-4 gap-4">
-              <div className="bg-white border border-slate-200 rounded-xl p-5">
-                <div className="text-xs font-medium text-slate-500">เรื่องร้องเรียนในระบบทั้งหมด</div>
-                <div className="mt-1.5 text-2xl font-bold text-[#0F294A] tabular-nums">
+            {/* 4-Column Operational Summary Strip */}
+            <div className="mt-6 grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+              <div className="bg-white/10 border border-white/15 rounded-xl p-4">
+                <div className="text-xs text-slate-300">เรื่องร้องเรียนทั้งหมด</div>
+                <div className="mt-1 text-xl sm:text-2xl font-bold text-white tabular-nums">
                   {stats.totalComplaints} เรื่อง
                 </div>
-                <div className="mt-1 text-xs text-slate-500">เชื่อมต่อ Cloud Firestore เรียลไทม์</div>
               </div>
-              <div className="bg-white border border-slate-200 rounded-xl p-5">
-                <div className="text-xs font-medium text-slate-500">ดำเนินการเสร็จสิ้นแล้ว</div>
-                <div className="mt-1.5 text-2xl font-bold text-emerald-700 tabular-nums">
+              <div className="bg-white/10 border border-white/15 rounded-xl p-4">
+                <div className="text-xs text-slate-300">แก้ไขเสร็จสิ้นแล้ว</div>
+                <div className="mt-1 text-xl sm:text-2xl font-bold text-[#D8B44B] tabular-nums">
                   {stats.resolvedComplaints} เรื่อง
                 </div>
-                <div className="mt-1 text-xs text-slate-500">ตรวจสอบย้อนหลังได้ทุกขั้นตอน</div>
               </div>
-              <div className="bg-white border border-slate-200 rounded-xl p-5">
-                <div className="text-xs font-medium text-slate-500">อยู่ระหว่างเร่งดำเนินการ</div>
-                <div className="mt-1.5 text-2xl font-bold text-[#9E7B16] tabular-nums">
+              <div className="bg-white/10 border border-white/15 rounded-xl p-4">
+                <div className="text-xs text-slate-300">กำลังดำเนินการ</div>
+                <div className="mt-1 text-xl sm:text-2xl font-bold text-white tabular-nums">
                   {stats.activeComplaints} เรื่อง
                 </div>
-                <div className="mt-1 text-xs text-slate-500">ติดตามสถานะแบบเรียลไทม์</div>
               </div>
-              <div className="bg-white border border-slate-200 rounded-xl p-5">
-                <div className="text-xs font-medium text-slate-500">ใบเสร็จภาษีออนไลน์ที่ออกแล้ว</div>
-                <div className="mt-1.5 text-2xl font-bold text-[#0F294A] tabular-nums">
+              <div className="bg-white/10 border border-white/15 rounded-xl p-4">
+                <div className="text-xs text-slate-300">ใบเสร็จภาษีออนไลน์</div>
+                <div className="mt-1 text-xl sm:text-2xl font-bold text-white tabular-nums">
                   {stats.paidTaxesCount} ฉบับ
                 </div>
-                <div className="mt-1 text-xs text-slate-500">รับ e-Receipt ทันทีหลังชำระ</div>
               </div>
             </div>
           </div>
         </section>
 
         {/* Main Citizen Service Hub */}
-        <section id="citizen-service-hub" className="max-w-7xl mx-auto px-4 sm:px-8 py-12">
-          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 pb-6 border-b border-slate-200">
+        <section id="citizen-service-hub" className="max-w-7xl mx-auto px-4 sm:px-8 py-8 sm:py-12">
+          <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-5 border-b border-slate-200">
             <div>
-              <h2 className="text-2xl font-bold text-[#0F294A]">บริการออนไลน์สำหรับประชาชน</h2>
+              <div className="flex flex-wrap items-center gap-3">
+                <h2 className="text-xl sm:text-2xl font-bold text-[#0F294A]">
+                  เลือกบริการที่ต้องการดำเนินการ
+                </h2>
+                {isAdminSignedIn && onOpenCitizenEditor && (
+                  <button
+                    type="button"
+                    onClick={onOpenCitizenEditor}
+                    className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 bg-[#C59B27] hover:bg-[#D8B44B] text-[#091B33] text-xs font-bold rounded-lg transition-colors cursor-pointer"
+                  >
+                    <Edit3 className="w-3.5 h-3.5" />
+                    <span>แก้ไขหน้าประชาชน (Admin)</span>
+                  </button>
+                )}
+              </div>
               <p className="text-sm text-slate-600 mt-1">
-                เข้าใช้งานได้ทันทีโดยไม่ต้องสมัครสมาชิกหรือเข้าสู่ระบบ
+                เข้าใช้งานได้ทันทีบนมือถือและคอมพิวเตอร์ ข้อมูลเชื่อมตรงกับเจ้าหน้าที่ผู้รับผิดชอบ
               </p>
             </div>
-            <div className="flex flex-wrap items-center gap-1.5 p-1 bg-slate-100 rounded-xl border border-slate-200">
+            <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-1.5 p-1 bg-slate-200/70 rounded-xl border border-slate-200">
               <button
                 type="button"
                 onClick={() => setActiveTab('complaint')}
-                className={`px-4 py-2 text-sm font-medium rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
+                className={`min-h-[44px] px-3.5 py-2 text-xs sm:text-sm font-semibold rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
                   activeTab === 'complaint'
                     ? 'bg-[#0F294A] text-white shadow-xs'
                     : 'text-slate-700 hover:text-[#0F294A]'
                 }`}
               >
-                แจ้งเหตุร้องเรียน
+                แจ้งร้องเรียน
               </button>
               <button
                 type="button"
                 onClick={() => setActiveTab('tax')}
-                className={`px-4 py-2 text-sm font-medium rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
+                className={`min-h-[44px] px-3.5 py-2 text-xs sm:text-sm font-semibold rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
                   activeTab === 'tax'
                     ? 'bg-[#0F294A] text-white shadow-xs'
                     : 'text-slate-700 hover:text-[#0F294A]'
                 }`}
               >
-                ชำระภาษีและค่าธรรมเนียม
+                ชำระภาษี / ค่าธรรมเนียม
               </button>
               <button
                 type="button"
                 onClick={() => setActiveTab('track')}
-                className={`px-4 py-2 text-sm font-medium rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
+                className={`min-h-[44px] px-3.5 py-2 text-xs sm:text-sm font-semibold rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
                   activeTab === 'track'
                     ? 'bg-[#0F294A] text-white shadow-xs'
                     : 'text-slate-700 hover:text-[#0F294A]'
                 }`}
               >
-                ติดตามสถานะเรียลไทม์
+                ติดตามสถานะคำร้อง
               </button>
               <button
                 type="button"
-                onClick={() => setActiveTab('news')}
-                className={`px-4 py-2 text-sm font-medium rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
-                  activeTab === 'news'
+                onClick={() => setActiveTab('contact')}
+                className={`min-h-[44px] px-3.5 py-2 text-xs sm:text-sm font-semibold rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
+                  activeTab === 'contact'
                     ? 'bg-[#0F294A] text-white shadow-xs'
                     : 'text-slate-700 hover:text-[#0F294A]'
                 }`}
               >
-                ข่าวสารและกิจกรรม
+                ติดต่อเจ้าหน้าที่
               </button>
             </div>
           </div>
 
           {/* TAB 1: CITIZEN COMPLAINT FORM */}
           {activeTab === 'complaint' && (
-            <div className="mt-8 grid grid-cols-1 lg:grid-cols-12 gap-8">
-              <div className="lg:col-span-8 bg-white border border-slate-200 rounded-2xl p-6 sm:p-8">
-                <div className="flex items-center justify-between gap-4 pb-5 border-b border-slate-200">
-                  <div>
-                    <h3 className="text-xl font-bold text-[#0F294A]">แบบฟอร์มแจ้งเหตุสาธารณภัยและเรื่องร้องเรียน</h3>
-                    <p className="text-sm text-slate-600 mt-1">
-                      ข้อมูลจะถูกบันทึกบน Cloud Firestore และแจ้งเตือนเจ้าหน้าที่ทันที
-                    </p>
-                  </div>
+            <div className="mt-6 sm:mt-8 grid grid-cols-1 lg:grid-cols-12 gap-6 sm:gap-8">
+              <div className="lg:col-span-8 bg-white border border-slate-200 rounded-2xl p-5 sm:p-8 shadow-xs">
+                <div className="pb-4 border-b border-slate-200">
+                  <h3 className="text-lg sm:text-xl font-bold text-[#0F294A]">
+                    แจ้งเรื่องร้องเรียน / เหตุสาธารณภัยออนไลน์
+                  </h3>
+                  <p className="text-sm text-slate-600 mt-1">
+                    กรอกรายละเอียด 3 ขั้นตอนง่ายๆ ระบบจะส่งแจ้งเตือนไปยังกองที่รับผิดชอบทันที
+                  </p>
                 </div>
 
                 {submittedComplaint ? (
-                  <div className="mt-6 bg-slate-50 border border-slate-200 rounded-xl p-6 space-y-4">
+                  <div className="mt-6 bg-slate-50 border border-slate-200 rounded-xl p-5 sm:p-6 space-y-5">
                     <div className="flex items-start gap-3">
                       <CheckCircle2 className="w-6 h-6 text-emerald-700 shrink-0 mt-0.5" />
                       <div>
@@ -579,27 +709,39 @@ export function CitizenPortal({
                           ส่งเรื่องร้องเรียนเข้าระบบเรียบร้อยแล้ว
                         </h4>
                         <p className="text-sm text-slate-600 mt-1">
-                          กรุณาบันทึกเลขที่ติดตามเรื่องของท่านเพื่อใช้ตรวจสอบความคืบหน้าแบบเรียลไทม์
+                          ระบบได้แจ้งเตือนไปยัง <strong>{submittedComplaint.assignedDepartment}</strong> เพื่อดำเนินการแล้ว
+                          กรุณาบันทึกรหัสติดตามเรื่องของท่านไว้
                         </p>
                       </div>
                     </div>
 
-                    <div className="bg-white border border-slate-200 rounded-lg p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                    <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                       <div>
-                        <div className="text-xs text-slate-500">เลขที่ติดตามเรื่อง (Tracking ID)</div>
+                        <div className="text-xs text-slate-500">รหัสติดตามเรื่อง (Tracking ID)</div>
                         <div className="text-2xl font-bold font-mono text-[#0F294A] tabular-nums mt-0.5">
                           {submittedComplaint.trackingCode}
                         </div>
                       </div>
-                      <div className="text-sm text-slate-700">
-                        <div>หน่วยงานรับผิดชอบ: {submittedComplaint.assignedDepartment}</div>
-                        <div className="text-xs text-slate-500 mt-0.5">
-                          สถานะปัจจุบัน: {STATUS_META[submittedComplaint.status].label}
-                        </div>
-                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void copyText('cmp-code', submittedComplaint.trackingCode)}
+                        className="min-h-[44px] inline-flex items-center justify-center gap-2 px-4 py-2 border border-slate-300 rounded-lg text-xs font-semibold text-[#0F294A] hover:bg-slate-50 cursor-pointer"
+                      >
+                        {copiedKey === 'cmp-code' ? (
+                          <>
+                            <Check className="w-4 h-4 text-emerald-700" />
+                            <span>คัดลอกรหัสแล้ว</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-4 h-4" />
+                            <span>คัดลอกรหัสติดตาม</span>
+                          </>
+                        )}
+                      </button>
                     </div>
 
-                    <div className="flex flex-wrap gap-3">
+                    <div className="flex flex-col sm:flex-row gap-3">
                       <button
                         type="button"
                         onClick={() => {
@@ -607,25 +749,25 @@ export function CitizenPortal({
                           setSelectedComplaintId(submittedComplaint.id);
                           setActiveTab('track');
                         }}
-                        className="px-4 py-2.5 bg-[#0F294A] hover:bg-[#163A66] text-white text-sm font-semibold rounded-lg transition-colors cursor-pointer"
+                        className="min-h-[44px] flex-1 px-5 py-2.5 bg-[#0F294A] hover:bg-[#163A66] text-white text-sm font-semibold rounded-lg transition-colors cursor-pointer"
                       >
                         ติดตามสถานะเรื่องนี้ทันที
                       </button>
                       <button
                         type="button"
                         onClick={() => setSubmittedComplaint(null)}
-                        className="px-4 py-2.5 bg-white hover:bg-slate-100 text-slate-800 border border-slate-300 text-sm font-medium rounded-lg transition-colors cursor-pointer"
+                        className="min-h-[44px] px-5 py-2.5 bg-white hover:bg-slate-100 text-slate-800 border border-slate-300 text-sm font-semibold rounded-lg transition-colors cursor-pointer"
                       >
-                        แจ้งเรื่องร้องเรียนเพิ่มเติม
+                        แจ้งเรื่องเพิ่มเติม
                       </button>
                     </div>
                   </div>
                 ) : (
                   <form onSubmit={handleSubmitComplaint} className="mt-6 space-y-6">
                     <div>
-                      <label className="block text-sm font-semibold text-slate-800 mb-2.5">
-                        ประเภทปัญหาหรือสาธารณภัย
-                      </label>
+                      <div className="text-sm font-bold text-[#0F294A] mb-2.5">
+                        ขั้นตอนที่ 1 · เลือกประเภทเรื่องที่ต้องการแจ้ง
+                      </div>
                       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
                         {COMPLAINT_CATEGORIES.map((item) => {
                           const selected = cmpCategory === item.value;
@@ -634,133 +776,150 @@ export function CitizenPortal({
                               key={item.value}
                               type="button"
                               onClick={() => setCmpCategory(item.value)}
-                              className={`text-left p-3.5 rounded-xl border transition-colors cursor-pointer ${
+                              className={`min-h-[60px] text-left p-3.5 rounded-xl border transition-colors cursor-pointer ${
                                 selected
-                                  ? 'border-[#0F294A] bg-[#0F294A]/5 text-[#0F294A]'
+                                  ? 'border-[#0F294A] bg-[#0F294A] text-white'
                                   : 'border-slate-200 hover:border-slate-300 bg-white text-slate-800'
                               }`}
                             >
-                              <div className="text-sm font-semibold">{item.label}</div>
-                              <div className="text-xs text-slate-500 mt-0.5">{item.hint}</div>
+                              <div className="text-sm font-bold">{item.label}</div>
+                              <div
+                                className={`text-xs mt-0.5 ${
+                                  selected ? 'text-[#D8B44B]' : 'text-slate-500'
+                                }`}
+                              >
+                                {item.hint}
+                              </div>
                             </button>
                           );
                         })}
                       </div>
                     </div>
 
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                      <div>
-                        <label htmlFor="cmp-village" className="block text-sm font-medium text-slate-800 mb-1.5">
-                          พื้นที่หมู่บ้าน
-                        </label>
-                        <select
-                          id="cmp-village"
-                          value={cmpVillage}
-                          onChange={(e) => setCmpVillage(e.target.value)}
-                          className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-[#0F294A]"
-                        >
-                          {TAKHLI_VILLAGES.map((v) => (
-                            <option key={v} value={v}>
-                              {v}
-                            </option>
-                          ))}
-                        </select>
+                    <div className="space-y-4">
+                      <div className="text-sm font-bold text-[#0F294A]">
+                        ขั้นตอนที่ 2 · ระบุสถานที่และรายละเอียดปัญหา
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                        <div>
+                          <label htmlFor="cmp-village" className="block text-sm font-medium text-slate-800 mb-1.5">
+                            พื้นที่หมู่บ้าน
+                          </label>
+                          <select
+                            id="cmp-village"
+                            value={cmpVillage}
+                            onChange={(e) => setCmpVillage(e.target.value)}
+                            className="w-full min-h-[44px] px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-[#0F294A]"
+                          >
+                            {TAKHLI_VILLAGES.map((v) => (
+                              <option key={v} value={v}>
+                                {v}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+
+                        <div>
+                          <label htmlFor="cmp-urgency" className="block text-sm font-medium text-slate-800 mb-1.5">
+                            ระดับความเร่งด่วน
+                          </label>
+                          <select
+                            id="cmp-urgency"
+                            value={cmpUrgency}
+                            onChange={(e) => setCmpUrgency(e.target.value as ComplaintUrgency)}
+                            className="w-full min-h-[44px] px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-[#0F294A]"
+                          >
+                            <option value="normal">ปกติ (ดำเนินการตามลำดับ)</option>
+                            <option value="urgent">เร่งด่วน (กระทบความปลอดภัย)</option>
+                            <option value="emergency">ฉุกเฉิน / สาธารณภัย (แจ้งทีม ปภ. ทันที)</option>
+                          </select>
+                        </div>
                       </div>
 
                       <div>
-                        <label htmlFor="cmp-urgency" className="block text-sm font-medium text-slate-800 mb-1.5">
-                          ระดับความเร่งด่วน
-                        </label>
-                        <select
-                          id="cmp-urgency"
-                          value={cmpUrgency}
-                          onChange={(e) => setCmpUrgency(e.target.value as ComplaintUrgency)}
-                          className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-[#0F294A]"
-                        >
-                          <option value="normal">ปกติ (ดำเนินการตามคิวงาน)</option>
-                          <option value="urgent">เร่งด่วน (กระทบความปลอดภัย)</option>
-                          <option value="emergency">ฉุกเฉิน / สาธารณภัย (ส่งทีม ปภ. ทันที)</option>
-                        </select>
-                      </div>
-                    </div>
-
-                    <div>
-                      <label htmlFor="cmp-title" className="block text-sm font-medium text-slate-800 mb-1.5">
-                        หัวข้อเรื่องร้องเรียน
-                      </label>
-                      <input
-                        id="cmp-title"
-                        type="text"
-                        required
-                        maxLength={200}
-                        value={cmpTitle}
-                        onChange={(e) => setCmpTitle(e.target.value)}
-                        placeholder="เช่น ไฟส่องสว่างริมถนนดับ 2 ต้น บริเวณหน้าศาลาประชาคม"
-                        className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0F294A]"
-                      />
-                    </div>
-
-                    <div>
-                      <label htmlFor="cmp-location" className="block text-sm font-medium text-slate-800 mb-1.5">
-                        จุดสังเกต / พิกัดสถานที่
-                      </label>
-                      <input
-                        id="cmp-location"
-                        type="text"
-                        maxLength={300}
-                        value={cmpLocation}
-                        onChange={(e) => setCmpLocation(e.target.value)}
-                        placeholder="ระบุซอย จุดอ้างอิง หรือจุดสังเกตใกล้เคียง"
-                        className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0F294A]"
-                      />
-                    </div>
-
-                    <div>
-                      <label htmlFor="cmp-desc" className="block text-sm font-medium text-slate-800 mb-1.5">
-                        รายละเอียดเหตุการณ์หรือปัญหาที่พบ
-                      </label>
-                      <textarea
-                        id="cmp-desc"
-                        rows={3}
-                        required
-                        maxLength={2000}
-                        value={cmpDescription}
-                        onChange={(e) => setCmpDescription(e.target.value)}
-                        placeholder="อธิบายลักษณะความเสียหายหรือความเดือดร้อนเพื่อให้เจ้าหน้าที่เตรียมอุปกรณ์เข้าแก้ไขได้ตรงจุด"
-                        className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0F294A]"
-                      />
-                    </div>
-
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                      <div>
-                        <label htmlFor="cmp-name" className="block text-sm font-medium text-slate-800 mb-1.5">
-                          ชื่อ-นามสกุลผู้แจ้ง
+                        <label htmlFor="cmp-title" className="block text-sm font-medium text-slate-800 mb-1.5">
+                          หัวข้อปัญหาที่พบ
                         </label>
                         <input
-                          id="cmp-name"
+                          id="cmp-title"
                           type="text"
                           required
-                          maxLength={120}
-                          value={cmpName}
-                          onChange={(e) => setCmpName(e.target.value)}
-                          placeholder="ระบุชื่อผู้ติดต่อ"
+                          maxLength={200}
+                          value={cmpTitle}
+                          onChange={(e) => setCmpTitle(e.target.value)}
+                          placeholder="เช่น ไฟส่องสว่างริมถนนดับ 2 ต้น บริเวณหน้าศาลาประชาคม"
+                          className="w-full min-h-[44px] px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0F294A]"
+                        />
+                      </div>
+
+                      <div>
+                        <label htmlFor="cmp-location" className="block text-sm font-medium text-slate-800 mb-1.5">
+                          จุดสังเกต / พิกัดใกล้เคียง (ไม่บังคับ)
+                        </label>
+                        <input
+                          id="cmp-location"
+                          type="text"
+                          maxLength={300}
+                          value={cmpLocation}
+                          onChange={(e) => setCmpLocation(e.target.value)}
+                          placeholder="ระบุซอย หน้าบ้านเลขที่ หรือจุดอ้างอิงใกล้เคียง"
+                          className="w-full min-h-[44px] px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0F294A]"
+                        />
+                      </div>
+
+                      <div>
+                        <label htmlFor="cmp-desc" className="block text-sm font-medium text-slate-800 mb-1.5">
+                          รายละเอียดเพิ่มเติม
+                        </label>
+                        <textarea
+                          id="cmp-desc"
+                          rows={3}
+                          required
+                          maxLength={2000}
+                          value={cmpDescription}
+                          onChange={(e) => setCmpDescription(e.target.value)}
+                          placeholder="อธิบายลักษณะปัญหาเพื่อให้เจ้าหน้าที่เตรียมอุปกรณ์เข้าแก้ไขได้รวดเร็ว"
                           className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0F294A]"
                         />
                       </div>
-                      <div>
-                        <label htmlFor="cmp-phone" className="block text-sm font-medium text-slate-800 mb-1.5">
-                          เบอร์โทรศัพท์ติดต่อกลับ
-                        </label>
-                        <input
-                          id="cmp-phone"
-                          type="tel"
-                          required
-                          maxLength={32}
-                          value={cmpPhone}
-                          onChange={(e) => setCmpPhone(e.target.value)}
-                          placeholder="08x-xxx-xxxx"
-                          className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0F294A]"
-                        />
+                    </div>
+
+                    <div className="space-y-4">
+                      <div className="text-sm font-bold text-[#0F294A]">
+                        ขั้นตอนที่ 3 · ข้อมูลผู้แจ้งเพื่อติดต่อกลับ
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                        <div>
+                          <label htmlFor="cmp-name" className="block text-sm font-medium text-slate-800 mb-1.5">
+                            ชื่อ-นามสกุลผู้แจ้ง
+                          </label>
+                          <input
+                            id="cmp-name"
+                            type="text"
+                            required
+                            maxLength={120}
+                            value={cmpName}
+                            onChange={(e) => setCmpName(e.target.value)}
+                            placeholder="ระบุชื่อผู้ติดต่อ"
+                            className="w-full min-h-[44px] px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0F294A]"
+                          />
+                        </div>
+                        <div>
+                          <label htmlFor="cmp-phone" className="block text-sm font-medium text-slate-800 mb-1.5">
+                            เบอร์โทรศัพท์มือถือ
+                          </label>
+                          <input
+                            id="cmp-phone"
+                            type="tel"
+                            required
+                            maxLength={32}
+                            value={cmpPhone}
+                            onChange={(e) => setCmpPhone(e.target.value)}
+                            placeholder="08x-xxx-xxxx"
+                            className="w-full min-h-[44px] px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0F294A]"
+                          />
+                        </div>
                       </div>
                     </div>
 
@@ -770,14 +929,14 @@ export function CitizenPortal({
                       </div>
                     )}
 
-                    <div className="pt-2 flex items-center justify-end">
+                    <div className="pt-2 flex justify-end">
                       <button
                         type="submit"
                         disabled={cmpSubmitting}
-                        className="inline-flex items-center gap-2 px-6 py-3 bg-[#0F294A] hover:bg-[#163A66] disabled:opacity-60 text-white text-sm font-semibold rounded-lg transition-colors cursor-pointer"
+                        className="w-full sm:w-auto min-h-[48px] inline-flex items-center justify-center gap-2 px-7 py-3 bg-[#0F294A] hover:bg-[#163A66] disabled:opacity-60 text-white text-sm font-bold rounded-xl transition-colors cursor-pointer"
                       >
                         <Send className="w-4 h-4 text-[#D8B44B]" />
-                        <span>{cmpSubmitting ? 'กำลังบันทึกข้อมูล...' : 'ส่งเรื่องร้องเรียนเข้าระบบ'}</span>
+                        <span>{cmpSubmitting ? 'กำลังส่งข้อมูล...' : 'ส่งเรื่องร้องเรียนเข้าระบบ'}</span>
                       </button>
                     </div>
                   </form>
@@ -785,39 +944,46 @@ export function CitizenPortal({
               </div>
 
               <aside className="lg:col-span-4 space-y-5">
-                <div className="bg-slate-50 border border-slate-200 rounded-2xl p-6">
-                  <h4 className="text-base font-bold text-[#0F294A]">ขั้นตอนการรับเรื่องและแก้ไขปัญหา</h4>
+                <div className="bg-white border border-slate-200 rounded-2xl p-6">
+                  <h4 className="text-base font-bold text-[#0F294A]">ขั้นตอนดำเนินการหลังแจ้งเรื่อง</h4>
                   <ol className="mt-4 space-y-4 text-sm text-slate-700">
                     <li className="pb-3 border-b border-slate-200">
-                      <div className="font-semibold text-slate-900">01. รับเรื่องและออกรหัสติดตาม</div>
+                      <div className="font-bold text-slate-900">1. คัดแยกกองรับผิดชอบอัตโนมัติ</div>
                       <p className="text-xs text-slate-600 mt-1">
-                        ระบบคัดแยกไปยังกองช่าง งาน ปภ. หรือกองสาธารณสุขโดยอัตโนมัติ
+                        ส่งเรื่องพร้อมแจ้งเตือนตรงไปยังกองช่าง งาน ปภ. กองสาธารณสุข หรือสำนักปลัดทันที
                       </p>
                     </li>
                     <li className="pb-3 border-b border-slate-200">
-                      <div className="font-semibold text-slate-900">02. แจ้งเตือนเจ้าหน้าที่ลงพื้นที่</div>
+                      <div className="font-bold text-slate-900">2. เจ้าหน้าที่ตรวจสอบและลงพื้นที่</div>
                       <p className="text-xs text-slate-600 mt-1">
-                        หัวหน้าส่วนและผู้ปฏิบัติการรับทราบพิกัดผ่านแจ้งเตือน Push Notification ทันที
+                        หัวหน้ากองมอบหมายผู้รับผิดชอบและอัปเดตสถานะความคืบหน้าให้ประชาชนทราบทันที
                       </p>
                     </li>
                     <li>
-                      <div className="font-semibold text-slate-900">03. รายงานผลการดำเนินงานโปร่งใส</div>
+                      <div className="font-bold text-slate-900">3. ตรวจสอบย้อนหลังด้วยรหัสติดตาม</div>
                       <p className="text-xs text-slate-600 mt-1">
-                        ประชาชนตรวจสอบความคืบหน้าและบันทึกผลการแก้ไขได้ตลอดเวลา
+                        ใช้รหัส TK-2569-xxxx หรือเลขท้ายเบอร์โทร 4 หลักตรวจสอบผลได้ตลอด 24 ชั่วโมง
                       </p>
                     </li>
                   </ol>
                 </div>
 
-                <div className="bg-[#0F294A] text-white rounded-2xl p-6 border border-[#0F294A]">
-                  <div className="flex items-center gap-2 text-[#D8B44B] text-xs font-semibold">
+                <div className="bg-[#0F294A] text-white rounded-2xl p-6 border border-[#C59B27]/40">
+                  <div className="flex items-center gap-2 text-[#D8B44B] text-xs font-bold">
                     <ShieldAlert className="w-4 h-4" />
-                    <span>สายด่วนเหตุฉุกเฉินและสาธารณภัย 24 ชม.</span>
+                    <span>แจ้งเหตุฉุกเฉินทางโทรศัพท์ 24 ชม.</span>
                   </div>
-                  <div className="mt-3 text-2xl font-bold tabular-nums">056-261-199</div>
+                  <div className="mt-3 text-2xl font-bold tabular-nums">{portalConfig.emergencyPhone}</div>
                   <p className="mt-2 text-xs text-slate-300 leading-relaxed">
-                    ศูนย์ป้องกันและบรรเทาสาธารณภัย องค์การบริหารส่วนตำบลตาคลี พร้อมรถดับเพลิง รถกระเช้า และหน่วยกู้ภัยเคลื่อนที่เร็ว
+                    ศูนย์ป้องกันและบรรเทาสาธารณภัย {portalConfig.organizationName} พร้อมรถดับเพลิง รถกระเช้า และทีมกู้ภัยเคลื่อนที่เร็ว
                   </p>
+                  <a
+                    href={toTelHref(portalConfig.emergencyPhone)}
+                    className="mt-4 min-h-[44px] w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 bg-[#C59B27] hover:bg-[#D8B44B] text-[#091B33] text-sm font-bold rounded-lg transition-colors"
+                  >
+                    <PhoneCall className="w-4 h-4" />
+                    <span>โทรแจ้งเหตุฉุกเฉินทันที</span>
+                  </a>
                 </div>
               </aside>
             </div>
@@ -825,19 +991,21 @@ export function CitizenPortal({
 
           {/* TAB 2: ONLINE TAX & FEE PAYMENT */}
           {activeTab === 'tax' && (
-            <div className="mt-8 space-y-6">
-              <div className="bg-white border border-slate-200 rounded-2xl p-6 sm:p-8">
-                <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-6 border-b border-slate-200">
+            <div className="mt-6 sm:mt-8 space-y-6">
+              <div className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-8 shadow-xs">
+                <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-5 border-b border-slate-200">
                   <div>
-                    <h3 className="text-xl font-bold text-[#0F294A]">ระบบชำระภาษีออนไลน์และค่าธรรมเนียม</h3>
+                    <h3 className="text-lg sm:text-xl font-bold text-[#0F294A]">
+                      ชำระภาษีและค่าธรรมเนียมออนไลน์
+                    </h3>
                     <p className="text-sm text-slate-600 mt-1">
-                      ตรวจสอบรายการภาษีที่ดินและสิ่งปลูกสร้าง ภาษีป้าย ค่าธรรมเนียมขยะมูลฝอย และรับใบเสร็จอิเล็กทรอนิกส์
+                      {portalConfig.taxGuideNote}
                     </p>
                   </div>
                   <button
                     type="button"
                     onClick={() => setShowAssessForm((v) => !v)}
-                    className="px-4 py-2.5 bg-white hover:bg-slate-50 text-[#0F294A] border border-slate-300 text-sm font-semibold rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+                    className="min-h-[44px] px-4 py-2.5 bg-[#0F294A] hover:bg-[#163A66] text-white text-sm font-semibold rounded-lg transition-colors whitespace-nowrap cursor-pointer"
                   >
                     {showAssessForm ? 'ซ่อนแบบฟอร์มยื่นชำระใหม่' : '+ ยื่นชำระภาษี / ค่าธรรมเนียมด้วยตนเอง'}
                   </button>
@@ -852,16 +1020,16 @@ export function CitizenPortal({
                 {showAssessForm && (
                   <form
                     onSubmit={handleCreateAssessment}
-                    className="mt-6 bg-slate-50 border border-slate-200 rounded-xl p-6 space-y-4"
+                    className="mt-6 bg-slate-50 border border-slate-200 rounded-xl p-5 space-y-4"
                   >
-                    <h4 className="text-base font-bold text-[#0F294A]">ยื่นแบบคำนวณและชำระค่าธรรมเนียมออนไลน์</h4>
+                    <h4 className="text-base font-bold text-[#0F294A]">ยื่นรายการและชำระค่าธรรมเนียมออนไลน์</h4>
                     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
                       <div>
                         <label className="block text-xs font-medium text-slate-700 mb-1">ประเภทภาษี / ค่าธรรมเนียม</label>
                         <select
                           value={assessCategory}
                           onChange={(e) => setAssessCategory(e.target.value as TaxCategory)}
-                          className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                          className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
                         >
                           <option value="ภาษีที่ดินและสิ่งปลูกสร้าง">ภาษีที่ดินและสิ่งปลูกสร้าง</option>
                           <option value="ภาษีป้าย">ภาษีป้าย</option>
@@ -878,7 +1046,7 @@ export function CitizenPortal({
                           value={assessName}
                           onChange={(e) => setAssessName(e.target.value)}
                           placeholder="ระบุชื่อผู้ชำระ"
-                          className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                          className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
                         />
                       </div>
                       <div>
@@ -889,7 +1057,7 @@ export function CitizenPortal({
                           value={assessCitizenId}
                           onChange={(e) => setAssessCitizenId(e.target.value)}
                           placeholder="1600400123821"
-                          className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white font-mono"
+                          className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white font-mono"
                         />
                       </div>
                       <div className="sm:col-span-2">
@@ -901,7 +1069,7 @@ export function CitizenPortal({
                           value={assessAddress}
                           onChange={(e) => setAssessAddress(e.target.value)}
                           placeholder="บ้านเลขที่ หมู่บ้าน ตำบลตาคลี"
-                          className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                          className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
                         />
                       </div>
                       <div>
@@ -913,16 +1081,17 @@ export function CitizenPortal({
                           required
                           value={assessAmount}
                           onChange={(e) => setAssessAmount(e.target.value)}
-                          className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white font-mono tabular-nums"
+                          className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white font-mono tabular-nums"
                         />
                       </div>
                     </div>
                     <div className="flex justify-end">
                       <button
                         type="submit"
-                        className="px-5 py-2.5 bg-[#0F294A] hover:bg-[#163A66] text-white text-sm font-semibold rounded-lg transition-colors cursor-pointer"
+                        disabled={assessLoading}
+                        className="min-h-[44px] px-5 py-2.5 bg-[#0F294A] hover:bg-[#163A66] disabled:opacity-60 text-white text-sm font-semibold rounded-lg transition-colors cursor-pointer"
                       >
-                        สร้างรายการและแสดง QR ชำระเงิน
+                        {assessLoading ? 'กำลังสร้างรายการ...' : 'สร้างรายการและแสดง QR ชำระเงิน'}
                       </button>
                     </div>
                   </form>
@@ -935,13 +1104,66 @@ export function CitizenPortal({
                       type="text"
                       value={taxQuery}
                       onChange={(e) => setTaxQuery(e.target.value)}
-                      placeholder="ค้นหาด้วยเลขบัตรประชาชน (เช่น 1600400123821), ชื่อผู้เสียภาษี หรือรหัสอ้างอิง TAX-69-00418"
-                      className="w-full pl-10 pr-4 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0F294A]"
+                      placeholder="ค้นหาด้วยเลขบัตรประชาชน (เช่น 1600400123821), ชื่อผู้เสียภาษี หรือรหัส TAX-69-00418"
+                      className="w-full min-h-[46px] pl-10 pr-4 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0F294A]"
                     />
                   </div>
                 </div>
 
-                <div className="mt-6 overflow-x-auto border border-slate-200 rounded-xl">
+                {/* Mobile Card List */}
+                <div className="mt-5 space-y-3 md:hidden">
+                  {taxRecords.length === 0 ? (
+                    <div className="p-6 text-center text-sm text-slate-500 border border-slate-200 rounded-xl">
+                      ไม่พบรายการภาษีตามเงื่อนไขที่ค้นหา
+                    </div>
+                  ) : (
+                    taxRecords.map((item) => (
+                      <div key={item.id} className="border border-slate-200 rounded-xl p-4 bg-white space-y-3">
+                        <div className="flex items-start justify-between gap-2">
+                          <div>
+                            <div className="text-xs font-mono font-bold text-[#0F294A] tabular-nums">
+                              {item.referenceNo} · ปี {item.fiscalYear}
+                            </div>
+                            <div className="text-sm font-bold text-slate-900 mt-0.5">{item.taxpayerName}</div>
+                            <div className="text-xs text-slate-600 mt-0.5">{item.category}</div>
+                          </div>
+                          <div className="text-right">
+                            <div className="text-base font-bold font-mono text-[#0F294A] tabular-nums">
+                              {formatBaht(item.amount)} ฿
+                            </div>
+                            <div className="text-[11px] text-slate-500 mt-0.5">
+                              {item.status === 'paid' ? 'ชำระแล้ว' : `กำหนด ${item.dueDate}`}
+                            </div>
+                          </div>
+                        </div>
+                        <div className="pt-2 border-t border-slate-100">
+                          {item.status === 'pending' ? (
+                            <button
+                              type="button"
+                              onClick={() => setPayingTax(item)}
+                              className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 px-4 py-2 bg-[#0F294A] hover:bg-[#163A66] text-white text-sm font-semibold rounded-lg cursor-pointer"
+                            >
+                              <QrCode className="w-4 h-4 text-[#D8B44B]" />
+                              <span>สแกนชำระเงินทันที</span>
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setReceiptTax(item)}
+                              className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 px-4 py-2 bg-slate-50 hover:bg-slate-100 text-[#0F294A] border border-slate-300 text-sm font-semibold rounded-lg cursor-pointer"
+                            >
+                              <FileText className="w-4 h-4" />
+                              <span>ดูใบเสร็จรับเงิน ({item.receiptNo})</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+
+                {/* Desktop Table */}
+                <div className="hidden md:block mt-6 overflow-x-auto border border-slate-200 rounded-xl">
                   <table className="w-full text-left border-collapse">
                     <thead>
                       <tr className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
@@ -996,7 +1218,7 @@ export function CitizenPortal({
                                 <button
                                   type="button"
                                   onClick={() => setPayingTax(item)}
-                                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 bg-[#0F294A] hover:bg-[#163A66] text-white text-xs font-semibold rounded-lg transition-colors cursor-pointer"
+                                  className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#0F294A] hover:bg-[#163A66] text-white text-xs font-semibold rounded-lg transition-colors cursor-pointer"
                                 >
                                   <QrCode className="w-3.5 h-3.5 text-[#D8B44B]" />
                                   <span>ชำระเงิน</span>
@@ -1005,7 +1227,7 @@ export function CitizenPortal({
                                 <button
                                   type="button"
                                   onClick={() => setReceiptTax(item)}
-                                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 bg-white hover:bg-slate-50 text-[#0F294A] border border-slate-300 text-xs font-semibold rounded-lg transition-colors cursor-pointer"
+                                  className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-white hover:bg-slate-50 text-[#0F294A] border border-slate-300 text-xs font-semibold rounded-lg transition-colors cursor-pointer"
                                 >
                                   <FileText className="w-3.5 h-3.5" />
                                   <span>ดูใบเสร็จ</span>
@@ -1024,32 +1246,32 @@ export function CitizenPortal({
 
           {/* TAB 3: REAL-TIME COMPLAINT TRACKER */}
           {activeTab === 'track' && (
-            <div className="mt-8 space-y-6">
-              <div className="bg-white border border-slate-200 rounded-2xl p-6 sm:p-8">
-                <div className="pb-6 border-b border-slate-200">
-                  <h3 className="text-xl font-bold text-[#0F294A]">
-                    ติดตามสถานะเรื่องร้องเรียนแบบเรียลไทม์
+            <div className="mt-6 sm:mt-8">
+              <div className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-8 shadow-xs">
+                <div className="pb-5 border-b border-slate-200">
+                  <h3 className="text-lg sm:text-xl font-bold text-[#0F294A]">
+                    ติดตามสถานะคำร้องแบบเรียลไทม์
                   </h3>
                   <p className="text-sm text-slate-600 mt-1">
-                    เชื่อมต่อฐานข้อมูล Cloud Firestore อัปเดตทันทีเมื่อเจ้าหน้าที่บันทึกผลการดำเนินงาน
+                    กรอกเลขที่ติดตามเรื่อง (เช่น TK-2569-0101), ชื่อหมู่บ้าน หรือเบอร์โทรศัพท์ 4 ตัวท้าย
                   </p>
                 </div>
 
-                <div className="mt-6 flex flex-col sm:flex-row gap-3">
+                <div className="mt-5 flex flex-col sm:flex-row gap-3">
                   <div className="relative flex-1">
                     <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
                     <input
                       type="text"
                       value={trackQuery}
                       onChange={(e) => setTrackQuery(e.target.value)}
-                      placeholder="ค้นหาด้วยเลขที่เรื่อง (เช่น TK-2569-0101), ชื่อหมู่บ้าน หรือเบอร์โทรศัพท์ 4 ตัวท้าย"
-                      className="w-full pl-10 pr-4 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0F294A]"
+                      placeholder="ค้นหาด้วยรหัสติดตาม TK-2569-0101, ชื่อหมู่บ้าน หรือเลขท้ายเบอร์โทร 4 หลัก"
+                      className="w-full min-h-[46px] pl-10 pr-4 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0F294A]"
                     />
                   </div>
                 </div>
 
                 <div className="mt-6 grid grid-cols-1 lg:grid-cols-12 gap-6">
-                  <div className="lg:col-span-5 border border-slate-200 rounded-xl divide-y divide-slate-200 max-h-[560px] overflow-y-auto">
+                  <div className="lg:col-span-5 border border-slate-200 rounded-xl divide-y divide-slate-200 max-h-[420px] lg:max-h-[560px] overflow-y-auto">
                     {trackedComplaints.length === 0 ? (
                       <div className="p-8 text-center text-sm text-slate-500">
                         ไม่พบเรื่องร้องเรียนที่ตรงกับคำค้นหา
@@ -1063,20 +1285,20 @@ export function CitizenPortal({
                             key={c.id}
                             type="button"
                             onClick={() => setSelectedComplaintId(c.id)}
-                            className={`w-full text-left p-4 transition-colors cursor-pointer ${
-                              active ? 'bg-[#0F294A]/5' : 'bg-white hover:bg-slate-50'
+                            className={`w-full min-h-[72px] text-left p-4 transition-colors cursor-pointer ${
+                              active ? 'bg-[#0F294A]/5 border-r-2 border-[#0F294A]' : 'bg-white hover:bg-slate-50'
                             }`}
                           >
                             <div className="flex items-center justify-between gap-2 text-xs text-slate-500">
-                              <span className="font-mono font-semibold text-[#0F294A] tabular-nums">
+                              <span className="font-mono font-bold text-[#0F294A] tabular-nums">
                                 {c.trackingCode}
                               </span>
-                              <span>{st.label}</span>
+                              <span className="font-semibold">{st.label}</span>
                             </div>
-                            <div className="mt-1.5 text-sm font-semibold text-slate-900 line-clamp-2">
+                            <div className="mt-1 text-sm font-semibold text-slate-900 line-clamp-2">
                               {c.title}
                             </div>
-                            <div className="mt-1.5 text-xs text-slate-500 flex flex-wrap items-center gap-1.5">
+                            <div className="mt-1 text-xs text-slate-500 flex flex-wrap items-center gap-1.5">
                               <span>{c.village}</span>
                               <span aria-hidden="true">·</span>
                               <span>{c.assignedDepartment}</span>
@@ -1087,7 +1309,7 @@ export function CitizenPortal({
                     )}
                   </div>
 
-                  <div className="lg:col-span-7 border border-slate-200 rounded-xl p-6 bg-slate-50/60">
+                  <div className="lg:col-span-7 border border-slate-200 rounded-xl p-5 sm:p-6 bg-slate-50/70">
                     {selectedComplaint ? (
                       <div className="space-y-6">
                         <div className="flex flex-wrap items-start justify-between gap-4 pb-4 border-b border-slate-200">
@@ -1122,7 +1344,7 @@ export function CitizenPortal({
                               return (
                                 <div key={stepKey} className="space-y-1.5">
                                   <div className={`h-2 rounded-full ${done ? 'bg-[#0F294A]' : 'bg-slate-200'}`} />
-                                  <div className={`text-xs font-medium ${done ? 'text-[#0F294A]' : 'text-slate-400'}`}>
+                                  <div className={`text-[11px] sm:text-xs font-medium ${done ? 'text-[#0F294A]' : 'text-slate-400'}`}>
                                     {STATUS_META[stepKey].label}
                                   </div>
                                 </div>
@@ -1163,7 +1385,7 @@ export function CitizenPortal({
                             {[...selectedComplaint.timeline].reverse().map((entry, idx) => (
                               <div
                                 key={`${entry.timestamp}-${idx}`}
-                                className="bg-white border border-slate-200 rounded-xl p-3.5 flex items-start justify-between gap-4"
+                                className="bg-white border border-slate-200 rounded-xl p-3.5 flex flex-col sm:flex-row sm:items-start justify-between gap-2"
                               >
                                 <div>
                                   <div className="text-sm font-semibold text-[#0F294A]">{entry.label}</div>
@@ -1180,7 +1402,7 @@ export function CitizenPortal({
                       </div>
                     ) : (
                       <div className="py-12 text-center text-sm text-slate-500">
-                        เลือกรายการทางด้านซ้ายเพื่อดูรายละเอียดและสถานะแบบเรียลไทม์
+                        เลือกรายการเพื่อดูรายละเอียดและสถานะแบบเรียลไทม์
                       </div>
                     )}
                   </div>
@@ -1189,152 +1411,192 @@ export function CitizenPortal({
             </div>
           )}
 
-          {/* TAB 4: PUBLIC NEWS & COMMUNITY ACTIVITIES */}
-          {activeTab === 'news' && (
-            <div className="mt-8 space-y-6">
-              <div className="bg-white border border-slate-200 rounded-2xl p-6 sm:p-8">
-                <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-6 border-b border-slate-200">
+          {/* TAB 4: CONTACT STAFF & DEPARTMENTS */}
+          {activeTab === 'contact' && (
+            <div className="mt-6 sm:mt-8 space-y-6">
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+                <div className="lg:col-span-5 bg-[#0F294A] text-white rounded-2xl p-6 sm:p-7 space-y-5">
                   <div>
-                    <h3 className="text-xl font-bold text-[#0F294A]">
-                      ข่าวสารประชาสัมพันธ์และกิจกรรมองค์การบริหารส่วนตำบลตาคลี
+                    <div className="text-xs font-bold text-[#D8B44B]">
+                      ช่องทางติดต่อสำนักงานหลัก
+                    </div>
+                    <h3 className="text-xl font-bold mt-1">
+                      {portalConfig.organizationName}
                     </h3>
-                    <p className="text-sm text-slate-600 mt-1">
-                      ประกาศราชการ ประกาศจัดซื้อจัดจ้าง กิจกรรมชุมชน และการแจ้งเตือนสาธารณภัย
+                    <p className="text-xs text-slate-300 mt-1">
+                      {portalConfig.officeHours}
                     </p>
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-1.5 p-1 bg-slate-100 rounded-xl border border-slate-200">
-                    {(
-                      ['ทั้งหมด', 'ข่าวประชาสัมพันธ์', 'ประกาศจัดซื้อจัดจ้าง', 'กิจกรรมชุมชน', 'แจ้งเตือนสาธารณภัย'] as const
-                    ).map((cat) => (
-                      <button
-                        key={cat}
-                        type="button"
-                        onClick={() => setNewsCategory(cat)}
-                        className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
-                          newsCategory === cat
-                            ? 'bg-[#0F294A] text-white'
-                            : 'text-slate-700 hover:text-[#0F294A]'
-                        }`}
+                  <div className="space-y-3 text-sm bg-white/10 border border-white/15 rounded-xl p-4">
+                    <div className="flex items-start gap-3">
+                      <MapPin className="w-4 h-4 text-[#D8B44B] shrink-0 mt-1" />
+                      <div>
+                        <div className="text-xs text-slate-300">ที่ตั้งสำนักงาน</div>
+                        <div className="font-medium mt-0.5">
+                          {portalConfig.officeAddress}
+                        </div>
+                      </div>
+                    </div>
+                    <div className="flex items-start gap-3">
+                      <Phone className="w-4 h-4 text-[#D8B44B] shrink-0 mt-1" />
+                      <div>
+                        <div className="text-xs text-slate-300">โทรศัพท์กลาง / สายด่วน ปภ.</div>
+                        <div className="font-mono font-bold text-white tabular-nums mt-0.5">
+                          {portalConfig.centralPhone} · สายด่วนฉุกเฉิน {portalConfig.emergencyPhone}
+                        </div>
+                      </div>
+                    </div>
+                    <div className="flex items-start gap-3">
+                      <Mail className="w-4 h-4 text-[#D8B44B] shrink-0 mt-1" />
+                      <div>
+                        <div className="text-xs text-slate-300">ไปรษณีย์อิเล็กทรอนิกส์ (E-mail)</div>
+                        <div className="font-mono text-white mt-0.5">{portalConfig.officialEmail}</div>
+                      </div>
+                    </div>
+                    <div className="flex items-start gap-3">
+                      <MessageSquare className="w-4 h-4 text-[#D8B44B] shrink-0 mt-1" />
+                      <div>
+                        <div className="text-xs text-slate-300">LINE Official Account</div>
+                        <div className="font-mono text-white mt-0.5">{portalConfig.lineId}</div>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <a
+                      href={toTelHref(portalConfig.centralPhone)}
+                      className="min-h-[44px] inline-flex items-center justify-center gap-2 px-4 py-2.5 bg-white text-[#0F294A] text-xs font-bold rounded-lg hover:bg-slate-100 transition-colors"
+                    >
+                      <PhoneCall className="w-4 h-4" />
+                      <span>โทรสำนักงานกลาง</span>
+                    </a>
+                    <a
+                      href={toTelHref(portalConfig.emergencyPhone)}
+                      className="min-h-[44px] inline-flex items-center justify-center gap-2 px-4 py-2.5 bg-[#C59B27] hover:bg-[#D8B44B] text-[#091B33] text-xs font-bold rounded-lg transition-colors"
+                    >
+                      <ShieldAlert className="w-4 h-4" />
+                      <span>โทรสายด่วน 24 ชม.</span>
+                    </a>
+                    <button
+                      type="button"
+                      onClick={() => void copyText('line-id', portalConfig.lineId)}
+                      className="min-h-[44px] inline-flex items-center justify-center gap-2 px-4 py-2.5 bg-white/10 hover:bg-white/20 text-white text-xs font-semibold rounded-lg transition-colors cursor-pointer"
+                    >
+                      {copiedKey === 'line-id' ? <Check className="w-4 h-4 text-[#D8B44B]" /> : <Copy className="w-4 h-4" />}
+                      <span>{copiedKey === 'line-id' ? `คัดลอก ${portalConfig.lineId} แล้ว` : `คัดลอก LINE ${portalConfig.lineId}`}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void copyText('email-id', portalConfig.officialEmail)}
+                      className="min-h-[44px] inline-flex items-center justify-center gap-2 px-4 py-2.5 bg-white/10 hover:bg-white/20 text-white text-xs font-semibold rounded-lg transition-colors cursor-pointer"
+                    >
+                      {copiedKey === 'email-id' ? <Check className="w-4 h-4 text-[#D8B44B]" /> : <Copy className="w-4 h-4" />}
+                      <span>{copiedKey === 'email-id' ? 'คัดลอกอีเมลแล้ว' : 'คัดลอกอีเมลองค์กร'}</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="lg:col-span-7 bg-white border border-slate-200 rounded-2xl p-5 sm:p-7 shadow-xs">
+                  <div className="pb-4 border-b border-slate-200">
+                    <h3 className="text-lg font-bold text-[#0F294A]">
+                      เบอร์ติดต่อเจ้าหน้าที่แยกตามส่วนราชการ (กอง / ฝ่าย)
+                    </h3>
+                    <p className="text-xs sm:text-sm text-slate-600 mt-1">
+                      กดปุ่มโทรศัพท์เพื่อโทรออกหาเจ้าหน้าที่ประจำกองได้โดยตรง หรือคัดลอกหมายเลข
+                    </p>
+                  </div>
+
+                  <div className="mt-5 grid grid-cols-1 md:grid-cols-2 gap-4">
+                    {portalConfig.divisions.map((div, divIdx) => (
+                      <div
+                        key={`${div.department}-${divIdx}`}
+                        className="border border-slate-200 rounded-xl p-4 bg-slate-50/70 flex flex-col justify-between gap-3"
                       >
-                        {cat}
-                      </button>
+                        <div>
+                          <div className="text-sm font-bold text-[#0F294A]">{div.department}</div>
+                          <p className="text-xs text-slate-600 mt-1 leading-relaxed">{div.scope}</p>
+                        </div>
+                        <div className="space-y-2.5 pt-2 border-t border-slate-200">
+                          <div className="flex items-center justify-between text-xs">
+                            <span className="font-mono font-bold text-sm text-[#0F294A] tabular-nums">
+                              {div.phone} {div.extension ? `(${div.extension})` : ''}
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-slate-500">{div.hours}</div>
+                          <div className="flex items-center gap-2">
+                            <a
+                              href={toTelHref(div.phone)}
+                              className="flex-1 min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3 py-2 bg-[#0F294A] hover:bg-[#163A66] text-white text-xs font-semibold rounded-lg transition-colors"
+                            >
+                              <PhoneCall className="w-3.5 h-3.5 text-[#D8B44B]" />
+                              <span>โทรติดต่อกองนี้</span>
+                            </a>
+                            <button
+                              type="button"
+                              onClick={() => void copyText(`${div.department}-${divIdx}`, div.phone)}
+                              className="min-h-[44px] px-3 py-2 border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold rounded-lg transition-colors cursor-pointer"
+                              aria-label={`คัดลอกเบอร์โทร ${div.department}`}
+                            >
+                              {copiedKey === `${div.department}-${divIdx}` ? (
+                                <Check className="w-4 h-4 text-emerald-700" />
+                              ) : (
+                                <Copy className="w-4 h-4" />
+                              )}
+                            </button>
+                          </div>
+                        </div>
+                      </div>
                     ))}
                   </div>
-                </div>
-
-                <div className="mt-6 flex flex-col sm:flex-row gap-3">
-                  <div className="relative flex-1">
-                    <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-                    <input
-                      type="text"
-                      value={newsQuery}
-                      onChange={(e) => setNewsQuery(e.target.value)}
-                      placeholder="ค้นหาข่าวสาร ประกาศจัดซื้อจัดจ้าง หรือกิจกรรม..."
-                      className="w-full pl-10 pr-4 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0F294A]"
-                    />
-                  </div>
-                </div>
-
-                {featuredNews && (
-                  <article className="mt-8 grid grid-cols-1 lg:grid-cols-12 gap-6 border border-slate-200 rounded-2xl overflow-hidden bg-slate-50">
-                    <div className="lg:col-span-5 min-h-[240px] bg-slate-200">
-                      {featuredNews.imageUrl ? (
-                        <img
-                          src={featuredNews.imageUrl}
-                          alt={featuredNews.title}
-                          referrerPolicy="no-referrer"
-                          className="w-full h-full object-cover"
-                        />
-                      ) : (
-                        <div className="w-full h-full bg-[#0F294A] flex items-center justify-center text-[#D8B44B]">
-                          <Newspaper className="w-12 h-12" />
-                        </div>
-                      )}
-                    </div>
-                    <div className="lg:col-span-7 p-6 sm:p-8 flex flex-col justify-between bg-white">
-                      <div>
-                        <div className="text-xs text-slate-500 flex flex-wrap items-center gap-2">
-                          <span className="font-semibold text-[#9E7B16]">{featuredNews.category}</span>
-                          <span aria-hidden="true">·</span>
-                          <span>{featuredNews.department}</span>
-                          <span aria-hidden="true">·</span>
-                          <span className="tabular-nums">{formatThaiDate(featuredNews.publishedAt)}</span>
-                        </div>
-                        <h4 className="mt-3 text-xl sm:text-2xl font-bold text-[#0F294A] text-balance">
-                          {featuredNews.title}
-                        </h4>
-                        <p className="mt-3 text-sm text-slate-600 leading-relaxed">{featuredNews.summary}</p>
-                      </div>
-                      <div className="mt-6">
-                        <button
-                          type="button"
-                          onClick={() => setReadingNews(featuredNews)}
-                          className="inline-flex items-center gap-1.5 text-sm font-semibold text-[#0F294A] hover:text-[#1E4E8C] cursor-pointer"
-                        >
-                          <span>อ่านรายละเอียดฉบับเต็ม</span>
-                          <ArrowRight className="w-4 h-4" />
-                        </button>
-                      </div>
-                    </div>
-                  </article>
-                )}
-
-                <div className="mt-6 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-                  {secondaryNews.map((item) => (
-                    <article
-                      key={item.id}
-                      className="border border-slate-200 rounded-xl overflow-hidden bg-white flex flex-col justify-between hover:border-slate-300 transition-colors"
-                    >
-                      <div>
-                        {item.imageUrl && (
-                          <div className="aspect-[4/3] bg-slate-100 overflow-hidden border-b border-slate-200">
-                            <img
-                              src={item.imageUrl}
-                              alt={item.title}
-                              referrerPolicy="no-referrer"
-                              className="w-full h-full object-cover"
-                            />
-                          </div>
-                        )}
-                        <div className="p-5">
-                          <div className="text-xs text-slate-500 flex flex-wrap items-center gap-1.5">
-                            <span className="font-medium text-[#0F294A]">{item.category}</span>
-                            <span aria-hidden="true">·</span>
-                            <span className="tabular-nums">{formatThaiDate(item.publishedAt)}</span>
-                          </div>
-                          <h5 className="mt-2 text-base font-bold text-slate-900 line-clamp-2">{item.title}</h5>
-                          <p className="mt-2 text-sm text-slate-600 line-clamp-3">{item.summary}</p>
-                        </div>
-                      </div>
-                      <div className="px-5 pb-5 pt-2 flex items-center justify-between border-t border-slate-100">
-                        <span className="text-xs text-slate-500">{item.department}</span>
-                        <button
-                          type="button"
-                          onClick={() => setReadingNews(item)}
-                          className="text-xs font-semibold text-[#0F294A] hover:underline cursor-pointer"
-                        >
-                          เปิดอ่านข่าว
-                        </button>
-                      </div>
-                    </article>
-                  ))}
                 </div>
               </div>
             </div>
           )}
         </section>
+
+        {/* Always-Visible Quick Contact Band */}
+        <section className="bg-white border-t border-slate-200 py-8">
+          <div className="max-w-7xl mx-auto px-4 sm:px-8 flex flex-col md:flex-row md:items-center justify-between gap-4">
+            <div>
+              <div className="text-xs font-bold text-[#9E7B16]">
+                ต้องการความช่วยเหลือหรือสอบถามเจ้าหน้าที่โดยตรง?
+              </div>
+              <div className="text-base sm:text-lg font-bold text-[#0F294A] mt-0.5">
+                ติดต่อสำนักงาน {portalConfig.organizationName} โทร {portalConfig.centralPhone} · สายด่วนเหตุฉุกเฉิน{' '}
+                {portalConfig.emergencyPhone}
+              </div>
+            </div>
+            <div className="flex flex-wrap gap-2.5">
+              <a
+                href={toTelHref(portalConfig.centralPhone)}
+                className="min-h-[44px] inline-flex items-center gap-2 px-4 py-2 bg-[#0F294A] hover:bg-[#163A66] text-white text-xs sm:text-sm font-semibold rounded-lg"
+              >
+                <PhoneCall className="w-4 h-4 text-[#D8B44B]" />
+                <span>โทรสำนักงานกลาง</span>
+              </a>
+              <button
+                type="button"
+                onClick={() => jumpToSection('contact')}
+                className="min-h-[44px] inline-flex items-center gap-2 px-4 py-2 border border-slate-300 hover:bg-slate-50 text-[#0F294A] text-xs sm:text-sm font-semibold rounded-lg cursor-pointer"
+              >
+                <span>ดูเบอร์โทรครบทุกกอง</span>
+                <ArrowRight className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+        </section>
       </main>
 
       {/* Footer */}
-      <footer className="bg-[#091B33] text-slate-300 border-t border-[#C59B27]/40 no-print">
-        <div className="max-w-7xl mx-auto px-4 sm:px-8 py-10 grid grid-cols-1 md:grid-cols-3 gap-8">
+      <footer className="bg-[#091B33] text-slate-300 border-t border-[#C59B27]/50 no-print">
+        <div className="max-w-7xl mx-auto px-4 sm:px-8 py-8 grid grid-cols-1 md:grid-cols-3 gap-6">
           <div className="flex items-start gap-3.5">
             <OfficialLogo size="md" />
             <div>
-              <div className="text-base font-bold text-white">องค์การบริหารส่วนตำบลตาคลี</div>
+              <div className="text-base font-bold text-white">{portalConfig.organizationName}</div>
               <div className="text-xs text-slate-400 mt-1">
-                อำเภอตาคลี จังหวัดนครสวรรค์ · ศูนย์บริการประชาชนและระบบบริหารองค์กรเบ็ดเสร็จ
+                {portalConfig.locationSubtitle} · ศูนย์บริการประชาชนและระบบบริหารองค์กรเบ็ดเสร็จ
               </div>
             </div>
           </div>
@@ -1343,33 +1605,82 @@ export function CitizenPortal({
             <div className="font-semibold text-[#D8B44B]">ติดต่อราชการและแจ้งเหตุฉุกเฉิน</div>
             <div className="flex items-center gap-2">
               <MapPin className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-              <span>หมู่ 1 ตำบลตาคลี อำเภอตาคลี จังหวัดนครสวรรค์ 60140</span>
+              <span>{portalConfig.officeAddress}</span>
             </div>
             <div className="flex items-center gap-2">
               <Phone className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-              <span>โทรศัพท์กลาง 056-261-100 · สายด่วน ปภ. 056-261-199</span>
+              <span>
+                โทร. {portalConfig.centralPhone} · สายด่วน ปภ. {portalConfig.emergencyPhone}
+              </span>
             </div>
           </div>
 
           <div className="text-xs flex flex-col md:items-end justify-between gap-3">
             <div className="text-slate-400">
-              เวลาทำการสำนักงาน: จันทร์–ศุกร์ 08:30–16:30 น. (บริการออนไลน์ 24 ชม.)
+              {portalConfig.officeHours}
             </div>
             <button
               type="button"
               onClick={currentStaff ? onEnterStaffWorkspace : onOpenStaffLogin}
-              className="inline-flex items-center gap-1.5 text-[#D8B44B] hover:text-white font-medium cursor-pointer"
+              className="min-h-[44px] inline-flex items-center gap-1.5 text-[#D8B44B] hover:text-white font-semibold cursor-pointer"
             >
-              <UserCheck className="w-3.5 h-3.5" />
+              <UserCheck className="w-4 h-4" />
               <span>
                 {currentStaff
                   ? `เข้าสู่พื้นที่งาน (${currentStaff.fullName})`
-                  : 'สำหรับพนักงานส่วนตำบล (Gmail Login)'}
+                  : 'สำหรับพนักงาน (Gmail + เลขประชาชน) / Admin'}
               </span>
             </button>
           </div>
         </div>
       </footer>
+
+      {/* Mobile Sticky Bottom Bar (<= 15% viewport height) */}
+      <nav
+        aria-label="เมนูลัดบริการประชาชนบนมือถือ"
+        className="lg:hidden fixed bottom-0 inset-x-0 h-16 bg-white/95 backdrop-blur-sm border-t border-slate-200 z-30 grid grid-cols-4 no-print"
+      >
+        <button
+          type="button"
+          onClick={() => jumpToSection('complaint')}
+          className={`flex flex-col items-center justify-center gap-1 text-[11px] font-semibold cursor-pointer ${
+            activeTab === 'complaint' ? 'text-[#0F294A] bg-slate-100' : 'text-slate-600'
+          }`}
+        >
+          <Megaphone className={`w-4 h-4 ${activeTab === 'complaint' ? 'text-[#9E7B16]' : ''}`} />
+          <span>ร้องเรียน</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => jumpToSection('tax')}
+          className={`flex flex-col items-center justify-center gap-1 text-[11px] font-semibold cursor-pointer ${
+            activeTab === 'tax' ? 'text-[#0F294A] bg-slate-100' : 'text-slate-600'
+          }`}
+        >
+          <CreditCard className={`w-4 h-4 ${activeTab === 'tax' ? 'text-[#9E7B16]' : ''}`} />
+          <span>ชำระภาษี</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => jumpToSection('track')}
+          className={`flex flex-col items-center justify-center gap-1 text-[11px] font-semibold cursor-pointer ${
+            activeTab === 'track' ? 'text-[#0F294A] bg-slate-100' : 'text-slate-600'
+          }`}
+        >
+          <Search className={`w-4 h-4 ${activeTab === 'track' ? 'text-[#9E7B16]' : ''}`} />
+          <span>ติดตาม</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => jumpToSection('contact')}
+          className={`flex flex-col items-center justify-center gap-1 text-[11px] font-semibold cursor-pointer ${
+            activeTab === 'contact' ? 'text-[#0F294A] bg-slate-100' : 'text-slate-600'
+          }`}
+        >
+          <Phone className={`w-4 h-4 ${activeTab === 'contact' ? 'text-[#9E7B16]' : ''}`} />
+          <span>ติดต่อ</span>
+        </button>
+      </nav>
 
       {/* PromptPay Payment Modal */}
       {payingTax && (
@@ -1382,7 +1693,11 @@ export function CitizenPortal({
               </div>
               <button
                 type="button"
-                onClick={() => setPayingTax(null)}
+                disabled={payingLoading}
+                onClick={() => {
+                  setPayingTax(null);
+                  setPayModalError(null);
+                }}
                 className="p-1.5 text-slate-300 hover:text-white rounded-lg cursor-pointer"
               >
                 <X className="w-4 h-4" />
@@ -1397,26 +1712,42 @@ export function CitizenPortal({
                 </div>
               </div>
 
-              <PromptPayQrGraphic refCode={payingTax.referenceNo} amount={payingTax.amount} />
+              <PromptPayQrGraphic
+                refCode={payingTax.referenceNo}
+                amount={payingTax.amount}
+                accountName={portalConfig.promptPayAccountName}
+                promptPayNumber={portalConfig.promptPayNumber}
+              />
 
               <p className="text-xs text-slate-500">
                 สแกน QR Code ผ่านแอปพลิเคชันธนาคารของท่าน แล้วกดยืนยันเพื่อออกใบเสร็จรับเงินอิเล็กทรอนิกส์ทันที
               </p>
 
+              {payModalError && (
+                <div className="text-left text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3.5 py-2.5">
+                  {payModalError}
+                </div>
+              )}
+
               <div className="flex gap-3">
                 <button
                   type="button"
-                  onClick={() => setPayingTax(null)}
-                  className="flex-1 py-2.5 px-4 border border-slate-300 text-slate-700 text-sm font-medium rounded-lg hover:bg-slate-50 cursor-pointer"
+                  disabled={payingLoading}
+                  onClick={() => {
+                    setPayingTax(null);
+                    setPayModalError(null);
+                  }}
+                  className="flex-1 min-h-[44px] py-2.5 px-4 border border-slate-300 text-slate-700 text-sm font-medium rounded-lg hover:bg-slate-50 cursor-pointer"
                 >
                   ยกเลิก
                 </button>
                 <button
                   type="button"
+                  disabled={payingLoading}
                   onClick={() => void handleConfirmPayment(payingTax)}
-                  className="flex-1 py-2.5 px-4 bg-[#0F294A] hover:bg-[#163A66] text-white text-sm font-semibold rounded-lg cursor-pointer"
+                  className="flex-1 min-h-[44px] py-2.5 px-4 bg-[#0F294A] hover:bg-[#163A66] disabled:opacity-60 text-white text-sm font-semibold rounded-lg cursor-pointer"
                 >
-                  ยืนยันการชำระเงิน
+                  {payingLoading ? 'กำลังออกใบเสร็จ...' : 'ยืนยันการชำระเงิน'}
                 </button>
               </div>
             </div>
@@ -1449,13 +1780,13 @@ export function CitizenPortal({
               </div>
             </div>
 
-            <div className="p-8 space-y-5">
+            <div className="p-6 sm:p-8 space-y-5">
               <div className="flex items-center justify-between border-b border-slate-200 pb-4">
                 <div className="flex items-center gap-3">
                   <OfficialLogo size="md" />
                   <div>
-                    <div className="text-base font-bold text-[#0F294A]">องค์การบริหารส่วนตำบลตาคลี</div>
-                    <div className="text-xs text-slate-500">อำเภอตาคลี จังหวัดนครสวรรค์</div>
+                    <div className="text-base font-bold text-[#0F294A]">{portalConfig.organizationName}</div>
+                    <div className="text-xs text-slate-500">{portalConfig.locationSubtitle}</div>
                   </div>
                 </div>
                 <div className="text-right">
@@ -1504,49 +1835,10 @@ export function CitizenPortal({
                 </table>
               </div>
 
-              <div className="flex items-center justify-between text-xs text-slate-500 pt-2 border-t border-slate-200">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 text-xs text-slate-500 pt-2 border-t border-slate-200">
                 <span>ช่องทางชำระ: {receiptTax.paymentChannel}</span>
                 <span>ลงลายมือชื่ออิเล็กทรอนิกส์โดย กองคลัง อบต.ตาคลี</span>
               </div>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Full News Reader Modal */}
-      {readingNews && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 no-print">
-          <div className="w-full max-w-2xl bg-white border border-slate-200 rounded-2xl shadow-xl overflow-hidden max-h-[90vh] flex flex-col">
-            <div className="px-6 py-4 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
-              <div className="text-xs text-slate-600 flex items-center gap-2">
-                <span className="font-semibold text-[#0F294A]">{readingNews.category}</span>
-                <span aria-hidden="true">·</span>
-                <span>{readingNews.department}</span>
-              </div>
-              <button
-                type="button"
-                onClick={() => setReadingNews(null)}
-                className="p-1.5 text-slate-500 hover:text-slate-900 rounded-lg cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <div className="overflow-y-auto p-6 sm:p-8 space-y-5">
-              {readingNews.imageUrl && (
-                <img
-                  src={readingNews.imageUrl}
-                  alt={readingNews.title}
-                  referrerPolicy="no-referrer"
-                  className="w-full max-h-72 object-cover rounded-xl border border-slate-200"
-                />
-              )}
-              <h3 className="text-2xl font-bold text-[#0F294A] leading-snug">{readingNews.title}</h3>
-              <div className="text-xs text-slate-500 flex items-center gap-2 border-b border-slate-200 pb-4">
-                <span>เผยแพร่: {formatThaiDate(readingNews.publishedAt)}</span>
-                <span aria-hidden="true">·</span>
-                <span>โดย {readingNews.author}</span>
-              </div>
-              <p className="text-base text-slate-700 leading-relaxed whitespace-pre-line">{readingNews.content}</p>
             </div>
           </div>
         </div>

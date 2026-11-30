@@ -26,30 +26,32 @@ service cloud.firestore {
       return request.auth != null;
     }
 
-    function isVerifiedUser() {
-      return isSignedIn() && request.auth.token.email_verified == true;
-    }
-
     function isOwner(uid) {
-      return isVerifiedUser() && request.auth.uid == uid;
+      return isSignedIn() && request.auth.uid == uid;
     }
 
     function isBootstrappedAdmin() {
-      return isVerifiedUser() && request.auth.token.email == 'takhlisao@gmail.com';
+      return isSignedIn() &&
+        request.auth.token.email_verified == true &&
+        request.auth.token.email == 'takhlisao@gmail.com';
     }
 
     function isAdmin() {
       return isBootstrappedAdmin() || (
-        isVerifiedUser() &&
+        isSignedIn() &&
         exists(/databases/$(database)/documents/admins/$(request.auth.uid))
       );
     }
 
     function isStaff() {
       return isAdmin() || (
-        isVerifiedUser() &&
+        isSignedIn() &&
         exists(/databases/$(database)/documents/staff/$(request.auth.uid))
       );
+    }
+
+    function staffDepartment() {
+      return get(/databases/$(database)/documents/staff_public/$(request.auth.uid)).data.department;
     }
 
     function isNonEmptyString(val, maxLen) {
@@ -70,13 +72,25 @@ service cloud.firestore {
         data.grantedAt is timestamp;
     }
 
+    function isValidAdminUsernameEntry(data, username) {
+      return data.keys().hasAll(['username', 'authEmail', 'ownerUid', 'displayName', 'updatedAt']) &&
+        data.keys().hasOnly(['username', 'authEmail', 'ownerUid', 'displayName', 'updatedAt']) &&
+        isValidId(data.username) &&
+        data.username == username &&
+        isNonEmptyString(data.authEmail, 160) &&
+        isValidId(data.ownerUid) &&
+        isNonEmptyString(data.displayName, 120) &&
+        data.updatedAt is timestamp;
+    }
+
     function isValidStaffPrivate(data, uid) {
       return data.keys().hasAll(['uid', 'gmail', 'phone', 'role', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['uid', 'gmail', 'phone', 'role', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'gmail', 'phone', 'nationalIdMasked', 'role', 'createdAt', 'updatedAt']) &&
         isValidId(data.uid) &&
         data.uid == uid &&
         isNonEmptyString(data.gmail, 160) &&
         isOptionalString(data.phone, 32) &&
+        (!('nationalIdMasked' in data) || isOptionalString(data.nationalIdMasked, 32)) &&
         data.role in ['executive', 'department_head', 'officer'] &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -392,6 +406,46 @@ service cloud.firestore {
         data.createdAt is timestamp;
     }
 
+    function isValidPortalConfig(data) {
+      return data.keys().hasAll([
+          'organizationName', 'locationSubtitle', 'heroTitle', 'heroSubtitle',
+          'heroBadgeText', 'heroSubCaption', 'announcementEnabled', 'announcementText',
+          'officeAddress', 'centralPhone', 'emergencyPhone', 'officialEmail',
+          'lineId', 'officeHours', 'promptPayAccountName', 'promptPayNumber',
+          'taxGuideNote', 'divisions', 'updatedByName', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'organizationName', 'locationSubtitle', 'heroTitle', 'heroSubtitle',
+          'heroBadgeText', 'heroSubCaption', 'announcementEnabled', 'announcementText',
+          'officeAddress', 'centralPhone', 'emergencyPhone', 'officialEmail',
+          'lineId', 'officeHours', 'promptPayAccountName', 'promptPayNumber',
+          'taxGuideNote', 'divisions', 'updatedByName', 'updatedAt'
+        ]) &&
+        isNonEmptyString(data.organizationName, 140) &&
+        isNonEmptyString(data.locationSubtitle, 160) &&
+        isNonEmptyString(data.heroTitle, 200) &&
+        isNonEmptyString(data.heroSubtitle, 500) &&
+        isNonEmptyString(data.heroBadgeText, 120) &&
+        isNonEmptyString(data.heroSubCaption, 160) &&
+        data.announcementEnabled is bool &&
+        isOptionalString(data.announcementText, 400) &&
+        isNonEmptyString(data.officeAddress, 250) &&
+        isNonEmptyString(data.centralPhone, 32) &&
+        isNonEmptyString(data.emergencyPhone, 32) &&
+        isNonEmptyString(data.officialEmail, 120) &&
+        isNonEmptyString(data.lineId, 80) &&
+        isNonEmptyString(data.officeHours, 160) &&
+        isNonEmptyString(data.promptPayAccountName, 140) &&
+        isNonEmptyString(data.promptPayNumber, 40) &&
+        isOptionalString(data.taxGuideNote, 400) &&
+        data.divisions is list &&
+        data.divisions.size() >= 1 &&
+        data.divisions.size() <= 15 &&
+        data.divisions[0] is map &&
+        isNonEmptyString(data.updatedByName, 120) &&
+        data.updatedAt is timestamp;
+    }
+
     // ==========================================
     // Collection Match Rules
     // ==========================================
@@ -408,20 +462,26 @@ service cloud.firestore {
       allow delete: if isAdmin() && isValidId(uid);
     }
 
-    // Staff Private PII (strictly owner or admin)
+    // Non-secret Admin Username Lookup (direct get only; no list for public)
+    match /admin_usernames/{username} {
+      allow get: if isValidId(username);
+      allow list: if isAdmin();
+      allow create, update: if isAdmin() &&
+        isValidId(username) &&
+        isValidAdminUsernameEntry(incoming(), username) &&
+        incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(username);
+    }
+
+    // Staff Private PII (strictly owner get or admin)
     match /staff/{uid} {
       allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
       allow list: if isAdmin();
-      allow create: if isValidId(uid) &&
+      allow create: if isAdmin() &&
+        isValidId(uid) &&
         isValidStaffPrivate(incoming(), uid) &&
         incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time && (
-          isAdmin() || (
-            isOwner(uid) &&
-            incoming().gmail == request.auth.token.email &&
-            incoming().role == 'officer'
-          )
-        );
+        incoming().updatedAt == request.time;
       allow update: if isValidId(uid) &&
         isValidStaffPrivate(incoming(), uid) &&
         incoming().uid == existing().uid &&
@@ -435,50 +495,43 @@ service cloud.firestore {
       allow delete: if isAdmin() && isValidId(uid);
     }
 
-    // Staff Public Directory (Non-PII org chart & leave balances)
+    // Staff Profile & Quotas (strictly owner get or admin list/manage)
     match /staff_public/{uid} {
-      allow get: if isValidId(uid) && isStaff();
-      allow list: if isStaff();
-      allow create: if isValidId(uid) &&
+      allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isAdmin() &&
+        isValidId(uid) &&
         isValidStaffPublic(incoming(), uid) &&
-        incoming().updatedAt == request.time && (
-          isAdmin() || (
-            isOwner(uid) &&
-            incoming().role == 'officer' &&
-            incoming().leaveQuotaAnnual == 15 &&
-            incoming().leaveUsedAnnual == 0 &&
-            incoming().leaveQuotaPersonal == 10 &&
-            incoming().leaveUsedPersonal == 0
-          )
-        );
-      allow update: if isValidId(uid) &&
+        incoming().updatedAt == request.time;
+      allow update: if isAdmin() &&
+        isValidId(uid) &&
         isValidStaffPublic(incoming(), uid) &&
         incoming().uid == existing().uid &&
-        incoming().updatedAt == request.time && (
-          isAdmin() || (
-            isStaff() &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['leaveUsedAnnual', 'leaveUsedPersonal', 'status', 'updatedAt'])
-          )
-        );
+        incoming().updatedAt == request.time;
       allow delete: if isAdmin() && isValidId(uid);
     }
 
-    // Private Citizen Complaints (reporter contact PII: staff read, public create)
+    // Private Citizen Complaints (department-scoped for staff, full access for admin, public create)
     match /complaints/{complaintId} {
-      allow get: if isValidId(complaintId) && isStaff();
-      allow list: if isStaff();
+      allow get: if isValidId(complaintId) && (
+        isAdmin() || (isStaff() && existing().assignedDepartment == staffDepartment())
+      );
+      allow list: if isAdmin() || (
+        isStaff() && resource.data.assignedDepartment == staffDepartment()
+      );
       allow create: if isValidId(complaintId) &&
         isValidComplaintPrivate(incoming()) &&
         incoming().status == 'received' &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
       allow update: if isValidId(complaintId) &&
-        isStaff() &&
         isValidComplaintPrivate(incoming()) &&
         incoming().trackingCode == existing().trackingCode &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time && (
           isAdmin() || (
+            isStaff() &&
+            existing().assignedDepartment == staffDepartment() &&
             existing().status != 'resolved' &&
             incoming().diff(existing()).affectedKeys().hasOnly([
               'status', 'assignedDepartment', 'assignedOfficer', 'resolutionNote', 'updatedAt'
@@ -498,12 +551,13 @@ service cloud.firestore {
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
       allow update: if isValidId(complaintId) &&
-        isStaff() &&
         isValidComplaintTracking(incoming()) &&
         incoming().trackingCode == existing().trackingCode &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time && (
           isAdmin() || (
+            isStaff() &&
+            existing().assignedDepartment == staffDepartment() &&
             existing().status != 'resolved' &&
             incoming().diff(existing()).affectedKeys().hasOnly([
               'status', 'assignedDepartment', 'assignedOfficer', 'resolutionNote', 'timeline', 'updatedAt'
@@ -525,10 +579,10 @@ service cloud.firestore {
       allow update: if isValidId(taxId) &&
         isValidTaxRecord(incoming()) &&
         incoming().referenceNo == existing().referenceNo &&
-        incoming().amount == existing().amount &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time && (
-          isAdmin() || (
+          (isAdmin() && (existing().status == 'pending' || incoming().amount == existing().amount)) || (
+            incoming().amount == existing().amount &&
             existing().status == 'pending' &&
             incoming().status == 'paid' &&
             incoming().paidAt == request.time &&
@@ -540,51 +594,49 @@ service cloud.firestore {
       allow delete: if isAdmin() && isValidId(taxId);
     }
 
-    // Public News & Community Activities
+    // Legacy News Collection (Admin cleanup only)
     match /news/{newsId} {
       allow get: if isValidId(newsId);
-      allow list: if true;
-      allow create: if isValidId(newsId) &&
-        isStaff() &&
-        isValidNewsArticle(incoming()) &&
-        incoming().authorUid == request.auth.uid &&
-        incoming().createdAt == request.time;
-      allow update: if isValidId(newsId) &&
-        isStaff() &&
-        isValidNewsArticle(incoming()) &&
-        incoming().authorUid == existing().authorUid &&
-        incoming().createdAt == existing().createdAt && (
-          isAdmin() ||
-          incoming().diff(existing()).affectedKeys().hasOnly(['title', 'summary', 'content', 'category', 'pinned'])
-        );
-      allow delete: if isAdmin() && isValidId(newsId);
+      allow list: if isAdmin();
+      allow create, update, delete: if isAdmin() && isValidId(newsId);
     }
 
-    // Internal Municipal Tasks
+    // Internal Municipal Tasks (strictly personal assignee or admin)
     match /tasks/{taskId} {
-      allow get: if isValidId(taskId) && isStaff();
-      allow list: if isStaff();
+      allow get: if isValidId(taskId) && (
+        isAdmin() || (isStaff() && existing().assigneeUid == request.auth.uid)
+      );
+      allow list: if isAdmin() || (
+        isStaff() && resource.data.assigneeUid == request.auth.uid
+      );
       allow create: if isValidId(taskId) &&
-        isStaff() &&
         isValidInternalTask(incoming()) &&
         incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
+        incoming().updatedAt == request.time && (
+          isAdmin() || (isStaff() && incoming().assigneeUid == request.auth.uid)
+        );
       allow update: if isValidId(taskId) &&
-        isStaff() &&
         isValidInternalTask(incoming()) &&
         incoming().code == existing().code &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time && (
-          isAdmin() ||
-          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'progress', 'updatedAt'])
+          isAdmin() || (
+            isStaff() &&
+            existing().assigneeUid == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'progress', 'updatedAt'])
+          )
         );
       allow delete: if isAdmin() && isValidId(taskId);
     }
 
-    // Electronic Documents & Online Approvals
+    // Electronic Documents & Online Approvals (strictly personal requester or admin)
     match /documents/{docId} {
-      allow get: if isValidId(docId) && isStaff();
-      allow list: if isStaff();
+      allow get: if isValidId(docId) && (
+        isAdmin() || (isStaff() && existing().requesterUid == request.auth.uid)
+      );
+      allow list: if isAdmin() || (
+        isStaff() && resource.data.requesterUid == request.auth.uid
+      );
       allow create: if isValidId(docId) &&
         isStaff() &&
         isValidApprovalDocument(incoming()) &&
@@ -593,26 +645,23 @@ service cloud.firestore {
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
       allow update: if isValidId(docId) &&
-        isStaff() &&
+        isAdmin() &&
         isValidApprovalDocument(incoming()) &&
         incoming().docNumber == existing().docNumber &&
         incoming().requesterUid == existing().requesterUid &&
         incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time && (
-          isAdmin() || (
-            existing().status in ['pending', 'returned'] &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'status', 'approverName', 'approverComment', 'updatedAt'
-            ])
-          )
-        );
+        incoming().updatedAt == request.time;
       allow delete: if isAdmin() && isValidId(docId);
     }
 
-    // Staff Online Leave Requests
+    // Staff Online Leave Requests (strictly personal requester or admin)
     match /leaves/{leaveId} {
-      allow get: if isValidId(leaveId) && isStaff();
-      allow list: if isStaff();
+      allow get: if isValidId(leaveId) && (
+        isAdmin() || (isStaff() && existing().staffUid == request.auth.uid)
+      );
+      allow list: if isAdmin() || (
+        isStaff() && resource.data.staffUid == request.auth.uid
+      );
       allow create: if isValidId(leaveId) &&
         isStaff() &&
         isValidLeaveRequest(incoming()) &&
@@ -621,16 +670,11 @@ service cloud.firestore {
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
       allow update: if isValidId(leaveId) &&
-        isStaff() &&
+        isAdmin() &&
         isValidLeaveRequest(incoming()) &&
         incoming().staffUid == existing().staffUid &&
         incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time && (
-          isAdmin() || (
-            existing().status == 'pending' &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'approverName', 'updatedAt'])
-          )
-        );
+        incoming().updatedAt == request.time;
       allow delete: if isAdmin() && isValidId(leaveId);
     }
 
@@ -700,6 +744,7 @@ service cloud.firestore {
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time && (
           isAdmin() || (
+            existing().organizerUid == request.auth.uid &&
             existing().status == 'confirmed' &&
             incoming().status == 'cancelled' &&
             incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
@@ -708,10 +753,18 @@ service cloud.firestore {
       allow delete: if isAdmin() && isValidId(bookingId);
     }
 
-    // Real-time Mission Notifications
+    // Real-time Department & Complaint Notifications
     match /notifications/{notificationId} {
-      allow get: if isValidId(notificationId) && isStaff();
-      allow list: if isStaff();
+      allow get: if isValidId(notificationId) && (
+        isAdmin() || (
+          isStaff() &&
+          (existing().targetDepartment == staffDepartment() || existing().targetDepartment == 'ทุกกอง')
+        )
+      );
+      allow list: if isAdmin() || (
+        isStaff() &&
+        (resource.data.targetDepartment == staffDepartment() || resource.data.targetDepartment == 'ทุกกอง')
+      );
       allow create: if isValidId(notificationId) &&
         isValidMissionNotification(incoming()) &&
         incoming().createdAt == request.time && (
@@ -724,8 +777,23 @@ service cloud.firestore {
         isStaff() &&
         isValidMissionNotification(incoming()) &&
         incoming().createdAt == existing().createdAt &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['readBy']);
+        incoming().diff(existing()).affectedKeys().hasOnly(['readBy']) && (
+          isAdmin() ||
+          existing().targetDepartment == staffDepartment() ||
+          existing().targetDepartment == 'ทุกกอง'
+        );
       allow delete: if isAdmin() && isValidId(notificationId);
+    }
+
+    // Admin-Editable Citizen Portal Configuration & Contact Channels
+    match /portal_config/{configId} {
+      allow get: if isValidId(configId);
+      allow list: if isAdmin();
+      allow create, update: if isAdmin() &&
+        isValidId(configId) &&
+        isValidPortalConfig(incoming()) &&
+        incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(configId);
     }
   }
 }

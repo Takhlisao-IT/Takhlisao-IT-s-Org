@@ -8,25 +8,31 @@ import {
   Calendar,
   CheckCircle2,
   ClipboardCheck,
+  Database,
   FileCheck2,
   FileSpreadsheet,
   Globe,
+  IdCard,
   LayoutDashboard,
   LogOut,
   Menu,
   MessageSquareWarning,
-  Newspaper,
   Package,
+  Phone,
   Plus,
   Printer,
   Send,
+  ShieldCheck,
   Smartphone,
+  UserCheck,
   Users,
   X,
 } from 'lucide-react';
+import { AdminDataManager, type AdminDatasetTab } from './AdminDataManager';
 import { OfficialLogo } from './OfficialLogo';
 import { PWAInstallButton } from './PWAInstallButton';
 import { formatBaht, formatThaiDate, formatThaiDateTime } from '../lib/api';
+import { formatAppError } from '../lib/firebase';
 import {
   bookMeetingRoom,
   broadcastStaffNotification,
@@ -37,14 +43,16 @@ import {
   decideApprovalDoc,
   decideOnlineLeave,
   markNotificationRead,
-  publishPublicNews,
   recordAssetTransaction,
   submitOnlineLeave,
   subscribeCollection,
   subscribePublicTaxes,
+  subscribeScopedCollection,
   subscribeStaffComplaints,
+  subscribeStaffOwnProfile,
   updateInternalTask,
   updateStaffComplaint,
+  updateStaffOwnPhone,
 } from '../lib/firestoreService';
 import { dispatchDevicePushNotification, requestPushPermission } from '../lib/notifications';
 import type {
@@ -61,25 +69,29 @@ import type {
   MeetingBooking,
   MeetingRoom,
   MissionNotification,
-  NewsCategory,
   StaffMember,
   StaffRole,
   TaxRecord,
   TaskStatus,
 } from '../types';
 
-type StaffModule =
+export type StaffModule =
   | 'dashboard'
+  | 'personal'
   | 'complaints'
   | 'tasks'
   | 'documents'
   | 'hr'
   | 'assets'
   | 'meetings'
-  | 'alerts_news';
+  | 'alerts'
+  | 'admin';
 
 interface StaffWorkspaceProps {
   currentStaff: StaffMember;
+  requestedModule?: StaffModule;
+  requestedAdminTab?: AdminDatasetTab;
+  navigationNonce?: number;
   onSwitchToCitizen: () => void;
   onLogout: () => void;
 }
@@ -115,14 +127,39 @@ function toIso(val: unknown): string {
 
 export function StaffWorkspace({
   currentStaff,
+  requestedModule,
+  requestedAdminTab,
+  navigationNonce,
   onSwitchToCitizen,
   onLogout,
 }: StaffWorkspaceProps) {
-  const [activeModule, setActiveModule] = useState<StaffModule>('dashboard');
+  const [liveStaff, setLiveStaff] = useState<StaffMember>(currentStaff);
+
+  const isAdminUser =
+    liveStaff.role === 'executive' || liveStaff.gmail.toLowerCase() === 'takhlisao@gmail.com';
+
+  const [activeModule, setActiveModule] = useState<StaffModule>(
+    requestedModule && (currentStaff.role === 'executive' || currentStaff.gmail.toLowerCase() === 'takhlisao@gmail.com')
+      ? requestedModule
+      : currentStaff.role === 'executive' || currentStaff.gmail.toLowerCase() === 'takhlisao@gmail.com'
+      ? 'dashboard'
+      : 'personal'
+  );
+
+  useEffect(() => {
+    if (requestedModule && isAdminUser) {
+      setActiveModule(requestedModule);
+    }
+  }, [requestedModule, navigationNonce, isAdminUser]);
+
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
-  // Live Firestore Collections
+  // Own Phone Edit State
+  const [ownPhone, setOwnPhone] = useState(currentStaff.phone);
+  const [savingPhone, setSavingPhone] = useState(false);
+
+  // Scoped Firestore Collections
   const [complaints, setComplaints] = useState<Complaint[]>([]);
   const [taxes, setTaxes] = useState<TaxRecord[]>([]);
   const [tasks, setTasks] = useState<InternalTask[]>([]);
@@ -140,7 +177,7 @@ export function StaffWorkspace({
   const [cmpFilterDept, setCmpFilterDept] = useState<'all' | DepartmentName>('all');
   const [selectedCmpId, setSelectedCmpId] = useState<string | null>(null);
   const [editCmpStatus, setEditCmpStatus] = useState<ComplaintStatus>('in_progress');
-  const [editCmpDept, setEditCmpDept] = useState<DepartmentName>('กองช่าง');
+  const [editCmpDept, setEditCmpDept] = useState<DepartmentName>(currentStaff.department);
   const [editCmpOfficer, setEditCmpOfficer] = useState('');
   const [editCmpNote, setEditCmpNote] = useState('');
 
@@ -191,27 +228,31 @@ export function StaffWorkspace({
   const [mtgAttendees, setMtgAttendees] = useState('15');
   const [mtgAgenda, setMtgAgenda] = useState('');
 
-  // Notifications & News state
+  // Notifications state
   const [alertTitle, setAlertTitle] = useState('');
   const [alertMessage, setAlertMessage] = useState('');
   const [alertSeverity, setAlertSeverity] = useState<'info' | 'warning' | 'urgent'>('urgent');
-  const [alertDept, setAlertDept] = useState<DepartmentName | 'ทุกกอง'>('ทุกกอง');
+  const [alertDept, setAlertDept] = useState<DepartmentName | 'ทุกกอง'>(currentStaff.department);
   const [pushStatus, setPushStatus] = useState<string>(
     typeof Notification !== 'undefined' ? Notification.permission : 'unsupported'
   );
 
-  const [newsTitle, setNewsTitle] = useState('');
-  const [newsCategory, setNewsCategory] = useState<NewsCategory>('ข่าวประชาสัมพันธ์');
-  const [newsSummary, setNewsSummary] = useState('');
-  const [newsContent, setNewsContent] = useState('');
-
+  // Sync live own profile (personal stats & leave balances update immediately)
   useEffect(() => {
-    const unsubs = [
-      subscribeStaffComplaints(setComplaints),
-      subscribePublicTaxes(setTaxes),
-      subscribeCollection<InternalTask>(
+    const unsubProfile = subscribeStaffOwnProfile(currentStaff.id, currentStaff.gmail, (profile) => {
+      setLiveStaff(profile);
+      setOwnPhone(profile.phone);
+    });
+    return () => unsubProfile();
+  }, [currentStaff.id, currentStaff.gmail]);
+
+  // Scoped Firestore listeners (strict data isolation for non-admin staff)
+  useEffect(() => {
+    const unsubs: (() => void)[] = [
+      subscribeStaffComplaints(isAdminUser, liveStaff.department, setComplaints),
+      subscribeScopedCollection<InternalTask>(
         'tasks',
-        'createdAt',
+        isAdminUser ? null : { field: 'assigneeUid', op: '==', value: liveStaff.id },
         (id, d) => ({
           id,
           code: String(d.code ?? ''),
@@ -229,9 +270,9 @@ export function StaffWorkspace({
         }),
         setTasks
       ),
-      subscribeCollection<ApprovalDocument>(
+      subscribeScopedCollection<ApprovalDocument>(
         'documents',
-        'createdAt',
+        isAdminUser ? null : { field: 'requesterUid', op: '==', value: liveStaff.id },
         (id, d) => ({
           id,
           docNumber: String(d.docNumber ?? ''),
@@ -250,30 +291,9 @@ export function StaffWorkspace({
         }),
         setDocuments
       ),
-      subscribeCollection<StaffMember>(
-        'staff_public',
-        null,
-        (id, d) => ({
-          id,
-          employeeCode: String(d.employeeCode ?? ''),
-          fullName: String(d.fullName ?? ''),
-          position: String(d.position ?? ''),
-          department: (d.department as DepartmentName) ?? 'สำนักปลัด',
-          gmail: id === currentStaff.id ? currentStaff.gmail : 'verified@gmail.com',
-          role: (d.role as StaffRole) ?? 'officer',
-          phone: '',
-          leaveQuotaAnnual: Number(d.leaveQuotaAnnual ?? 15),
-          leaveUsedAnnual: Number(d.leaveUsedAnnual ?? 0),
-          leaveQuotaPersonal: Number(d.leaveQuotaPersonal ?? 10),
-          leaveUsedPersonal: Number(d.leaveUsedPersonal ?? 0),
-          status: (d.status as StaffMember['status']) ?? 'active',
-          joinedDate: String(d.joinedDate ?? ''),
-        }),
-        setStaffDirectory
-      ),
-      subscribeCollection<LeaveRequest>(
+      subscribeScopedCollection<LeaveRequest>(
         'leaves',
-        'createdAt',
+        isAdminUser ? null : { field: 'staffUid', op: '==', value: liveStaff.id },
         (id, d) => ({
           id,
           staffId: String(d.staffUid ?? ''),
@@ -289,6 +309,23 @@ export function StaffWorkspace({
           createdAt: toIso(d.createdAt),
         }),
         setLeaves
+      ),
+      subscribeScopedCollection<MissionNotification>(
+        'notifications',
+        isAdminUser
+          ? null
+          : { field: 'targetDepartment', op: 'in', value: [liveStaff.department, 'ทุกกอง'] },
+        (id, d) => ({
+          id,
+          title: String(d.title ?? ''),
+          message: String(d.message ?? ''),
+          severity: (d.severity as MissionNotification['severity']) ?? 'info',
+          category: (d.category as MissionNotification['category']) ?? 'ภารกิจด่วน',
+          targetDepartment: (d.targetDepartment as MissionNotification['targetDepartment']) ?? 'ทุกกอง',
+          createdAt: toIso(d.createdAt),
+          readBy: Array.isArray(d.readBy) ? (d.readBy as string[]) : [],
+        }),
+        setNotifications
       ),
       subscribeCollection<AssetItem>(
         'assets',
@@ -351,7 +388,7 @@ export function StaffWorkspace({
           title: String(d.title ?? ''),
           department: (d.department as DepartmentName) ?? 'สำนักปลัด',
           organizerName: String(d.organizerName ?? ''),
-          organizerGmail: '',
+          organizerGmail: String(d.organizerUid ?? ''),
           date: String(d.date ?? ''),
           startTime: String(d.startTime ?? ''),
           endTime: String(d.endTime ?? ''),
@@ -362,41 +399,67 @@ export function StaffWorkspace({
         }),
         setMeetings
       ),
-      subscribeCollection<MissionNotification>(
-        'notifications',
-        'createdAt',
-        (id, d) => ({
-          id,
-          title: String(d.title ?? ''),
-          message: String(d.message ?? ''),
-          severity: (d.severity as MissionNotification['severity']) ?? 'info',
-          category: (d.category as MissionNotification['category']) ?? 'ภารกิจด่วน',
-          targetDepartment: (d.targetDepartment as MissionNotification['targetDepartment']) ?? 'ทุกกอง',
-          createdAt: toIso(d.createdAt),
-          readBy: Array.isArray(d.readBy) ? (d.readBy as string[]) : [],
-        }),
-        setNotifications
-      ),
     ];
+
+    // Admin-only collections (Staff directory & Executive tax overview)
+    if (isAdminUser) {
+      unsubs.push(
+        subscribePublicTaxes(setTaxes),
+        subscribeCollection<StaffMember>(
+          'staff_public',
+          null,
+          (id, d) => ({
+            id,
+            employeeCode: String(d.employeeCode ?? ''),
+            fullName: String(d.fullName ?? ''),
+            position: String(d.position ?? ''),
+            department: (d.department as DepartmentName) ?? 'สำนักปลัด',
+            gmail: id === liveStaff.id ? liveStaff.gmail : '',
+            role: (d.role as StaffRole) ?? 'officer',
+            phone: '',
+            leaveQuotaAnnual: Number(d.leaveQuotaAnnual ?? 15),
+            leaveUsedAnnual: Number(d.leaveUsedAnnual ?? 0),
+            leaveQuotaPersonal: Number(d.leaveQuotaPersonal ?? 10),
+            leaveUsedPersonal: Number(d.leaveUsedPersonal ?? 0),
+            status: (d.status as StaffMember['status']) ?? 'active',
+            joinedDate: String(d.joinedDate ?? ''),
+          }),
+          setStaffDirectory
+        )
+      );
+    }
 
     return () => {
       for (const unsub of unsubs) unsub();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentStaff.id]);
+  }, [liveStaff.id, liveStaff.department, isAdminUser]);
 
   function notifyFeedback(type: 'ok' | 'err', text: string) {
     setFeedback({ type, text });
     setTimeout(() => setFeedback(null), 5000);
   }
 
+  async function handleSaveOwnPhone(e: React.FormEvent) {
+    e.preventDefault();
+    setSavingPhone(true);
+    try {
+      await updateStaffOwnPhone(liveStaff.id, ownPhone);
+      notifyFeedback('ok', 'อัปเดตเบอร์โทรศัพท์ส่วนตัวเรียบร้อยแล้ว');
+    } catch (err) {
+      notifyFeedback('err', formatAppError(err, 'อัปเดตเบอร์โทรศัพท์ไม่สำเร็จ'));
+    } finally {
+      setSavingPhone(false);
+    }
+  }
+
   const filteredComplaints = useMemo(() => {
     return complaints.filter((c) => {
       const matchSt = cmpFilterStatus === 'all' || c.status === cmpFilterStatus;
-      const matchDept = cmpFilterDept === 'all' || c.assignedDepartment === cmpFilterDept;
+      const matchDept = !isAdminUser || cmpFilterDept === 'all' || c.assignedDepartment === cmpFilterDept;
       return matchSt && matchDept;
     });
-  }, [complaints, cmpFilterStatus, cmpFilterDept]);
+  }, [complaints, cmpFilterStatus, cmpFilterDept, isAdminUser]);
 
   const selectedCmp = useMemo(() => {
     if (selectedCmpId) {
@@ -405,6 +468,14 @@ export function StaffWorkspace({
     }
     return filteredComplaints[0] ?? null;
   }, [complaints, filteredComplaints, selectedCmpId]);
+
+  useEffect(() => {
+    if (!selectedCmp) return;
+    setEditCmpStatus(selectedCmp.status);
+    setEditCmpDept(selectedCmp.assignedDepartment);
+    setEditCmpOfficer(selectedCmp.assignedOfficer ?? '');
+    setEditCmpNote(selectedCmp.resolutionNote ?? '');
+  }, [selectedCmp?.id]);
 
   function selectComplaintForEdit(c: Complaint) {
     setSelectedCmpId(c.id);
@@ -426,11 +497,12 @@ export function StaffWorkspace({
           assignedOfficer: editCmpOfficer,
           resolutionNote: editCmpNote,
         },
-        currentStaff.fullName
+        liveStaff.fullName,
+        liveStaff.id
       );
-      notifyFeedback('ok', `อัปเดตเรื่อง ${selectedCmp.trackingCode} บน Firestore เรียบร้อยแล้ว`);
+      notifyFeedback('ok', `อัปเดตเรื่อง ${selectedCmp.trackingCode} เรียบร้อยแล้ว`);
     } catch (err) {
-      notifyFeedback('err', err instanceof Error ? err.message : 'อัปเดตไม่สำเร็จ');
+      notifyFeedback('err', formatAppError(err, 'อัปเดตไม่สำเร็จ'));
     }
   }
 
@@ -440,18 +512,26 @@ export function StaffWorkspace({
       await createInternalTask({
         title: newTaskTitle,
         description: newTaskDesc,
-        department: newTaskDept,
+        department: isAdminUser ? newTaskDept : liveStaff.department,
         dueDate: newTaskDue,
         priority: newTaskPriority,
-        actor: currentStaff,
+        actor: liveStaff,
         existingCount: tasks.length,
       });
       setShowNewTask(false);
       setNewTaskTitle('');
       setNewTaskDesc('');
-      notifyFeedback('ok', 'เพิ่มภารกิจภายในองค์กรเรียบร้อยแล้ว');
+      notifyFeedback('ok', 'บันทึกภารกิจเรียบร้อยแล้ว');
     } catch (err) {
-      notifyFeedback('err', err instanceof Error ? err.message : 'สร้างงานไม่สำเร็จ');
+      notifyFeedback('err', formatAppError(err, 'สร้างงานไม่สำเร็จ'));
+    }
+  }
+
+  async function handleUpdateTask(taskId: string, patch: { status: TaskStatus; progress: number }) {
+    try {
+      await updateInternalTask(taskId, patch);
+    } catch (err) {
+      notifyFeedback('err', formatAppError(err, 'อัปเดตความคืบหน้างานไม่สำเร็จ'));
     }
   }
 
@@ -463,7 +543,7 @@ export function StaffWorkspace({
         docType,
         budgetAmount: docBudget ? Number(docBudget) : undefined,
         summary: docSummary,
-        actor: currentStaff,
+        actor: liveStaff,
         existingCount: documents.length,
       });
       setShowNewDoc(false);
@@ -472,18 +552,18 @@ export function StaffWorkspace({
       setDocSummary('');
       notifyFeedback('ok', 'ส่งเอกสารเข้าสู่ระบบขออนุมัติออนไลน์แล้ว');
     } catch (err) {
-      notifyFeedback('err', err instanceof Error ? err.message : 'ส่งเอกสารไม่สำเร็จ');
+      notifyFeedback('err', formatAppError(err, 'ส่งเอกสารไม่สำเร็จ'));
     }
   }
 
   async function handleDecideDoc(docItem: ApprovalDocument, status: 'approved' | 'returned' | 'rejected') {
     try {
-      await decideApprovalDoc(docItem, status, decisionComment, currentStaff);
+      await decideApprovalDoc(docItem, status, decisionComment, liveStaff);
       setDecidingDoc(null);
       setDecisionComment('');
       notifyFeedback('ok', `บันทึกผลการพิจารณาเอกสาร ${docItem.docNumber} เรียบร้อยแล้ว`);
     } catch (err) {
-      notifyFeedback('err', err instanceof Error ? err.message : 'ดำเนินการไม่สำเร็จ');
+      notifyFeedback('err', formatAppError(err, 'ดำเนินการไม่สำเร็จ'));
     }
   }
 
@@ -496,22 +576,22 @@ export function StaffWorkspace({
         endDate: lvEnd,
         days: Number(lvDays),
         reason: lvReason,
-        actor: currentStaff,
+        actor: liveStaff,
       });
       setShowNewLeave(false);
       setLvReason('');
       notifyFeedback('ok', 'ยื่นใบลาออนไลน์เรียบร้อยแล้ว');
     } catch (err) {
-      notifyFeedback('err', err instanceof Error ? err.message : 'ยื่นใบลาไม่สำเร็จ');
+      notifyFeedback('err', formatAppError(err, 'ยื่นใบลาไม่สำเร็จ'));
     }
   }
 
   async function handleDecideLeave(leave: LeaveRequest, status: 'approved' | 'rejected') {
     try {
-      await decideOnlineLeave(leave, status, currentStaff, staffDirectory);
+      await decideOnlineLeave(leave, status, liveStaff, staffDirectory);
       notifyFeedback('ok', status === 'approved' ? 'อนุมัติใบลาและตัดยอดวันลาแล้ว' : 'ปฏิเสธใบลาแล้ว');
     } catch (err) {
-      notifyFeedback('err', err instanceof Error ? err.message : 'ดำเนินการไม่สำเร็จ');
+      notifyFeedback('err', formatAppError(err, 'ดำเนินการไม่สำเร็จ'));
     }
   }
 
@@ -524,14 +604,14 @@ export function StaffWorkspace({
         totalQuantity: Number(astQty),
         unit: astUnit,
         location: astLocation,
-        actor: currentStaff,
+        actor: liveStaff,
         existingCount: assets.length,
       });
       setShowNewAsset(false);
       setAstName('');
       notifyFeedback('ok', 'เพิ่มรายการทรัพย์สิน/วัสดุเข้าคลังแล้ว');
     } catch (err) {
-      notifyFeedback('err', err instanceof Error ? err.message : 'เพิ่มรายการไม่สำเร็จ');
+      notifyFeedback('err', formatAppError(err, 'เพิ่มรายการไม่สำเร็จ'));
     }
   }
 
@@ -539,12 +619,12 @@ export function StaffWorkspace({
     e.preventDefault();
     if (!txAsset) return;
     try {
-      await recordAssetTransaction(txAsset, txAction, Number(txQty), txNote, currentStaff);
+      await recordAssetTransaction(txAsset, txAction, Number(txQty), txNote, liveStaff);
       setTxAsset(null);
       setTxNote('');
       notifyFeedback('ok', 'บันทึกการเบิกจ่าย/รับคืนคลังทรัพย์สินเรียบร้อยแล้ว');
     } catch (err) {
-      notifyFeedback('err', err instanceof Error ? err.message : 'บันทึกรายการคลังไม่สำเร็จ');
+      notifyFeedback('err', formatAppError(err, 'บันทึกรายการคลังไม่สำเร็จ'));
     }
   }
 
@@ -564,14 +644,23 @@ export function StaffWorkspace({
         endTime: mtgEnd,
         attendeesCount: Number(mtgAttendees),
         agenda: mtgAgenda,
-        actor: currentStaff,
+        actor: liveStaff,
         existingBookings: meetings,
       });
       setMtgTitle('');
       setMtgAgenda('');
       notifyFeedback('ok', 'จองห้องประชุมและแจ้งเตือนผู้เกี่ยวข้องเรียบร้อยแล้ว');
     } catch (err) {
-      notifyFeedback('err', err instanceof Error ? err.message : 'ไม่สามารถจองห้องประชุมได้');
+      notifyFeedback('err', formatAppError(err, 'ไม่สามารถจองห้องประชุมได้'));
+    }
+  }
+
+  async function handleCancelMeeting(bookingId: string) {
+    try {
+      await cancelMeetingBooking(bookingId);
+      notifyFeedback('ok', 'ยกเลิกการจองห้องประชุมเรียบร้อยแล้ว');
+    } catch (err) {
+      notifyFeedback('err', formatAppError(err, 'ไม่สามารถยกเลิกการจองห้องประชุมได้'));
     }
   }
 
@@ -582,49 +671,58 @@ export function StaffWorkspace({
         title: alertTitle,
         message: alertMessage,
         severity: alertSeverity,
-        targetDepartment: alertDept,
-        actor: currentStaff,
+        targetDepartment: isAdminUser ? alertDept : liveStaff.department,
+        actor: liveStaff,
       });
       await dispatchDevicePushNotification(alertTitle, alertMessage);
       setAlertTitle('');
       setAlertMessage('');
-      notifyFeedback('ok', 'ส่งแจ้งเตือนภารกิจแบบเรียลไทม์ไปยังทุกอุปกรณ์แล้ว');
+      notifyFeedback('ok', 'ส่งแจ้งเตือนภารกิจแบบเรียลไทม์แล้ว');
     } catch (err) {
-      notifyFeedback('err', err instanceof Error ? err.message : 'ส่งแจ้งเตือนไม่สำเร็จ');
+      notifyFeedback('err', formatAppError(err, 'ส่งแจ้งเตือนไม่สำเร็จ'));
     }
   }
 
-  async function handlePublishNews(e: React.FormEvent) {
-    e.preventDefault();
+  async function handleMarkNotificationRead(ntf: MissionNotification) {
     try {
-      await publishPublicNews({
-        title: newsTitle,
-        category: newsCategory,
-        summary: newsSummary,
-        content: newsContent,
-        actor: currentStaff,
-      });
-      setNewsTitle('');
-      setNewsSummary('');
-      setNewsContent('');
-      notifyFeedback('ok', 'เผยแพร่ข่าวสารสู่หน้าเว็บไซต์ประชาชนเรียบร้อยแล้ว');
+      await markNotificationRead(ntf, liveStaff.id);
     } catch (err) {
-      notifyFeedback('err', err instanceof Error ? err.message : 'เผยแพร่ข่าวไม่สำเร็จ');
+      notifyFeedback('err', formatAppError(err, 'ไม่สามารถอัปเดตสถานะการอ่านแจ้งเตือนได้'));
     }
   }
 
   async function handleEnablePush() {
-    const res = await requestPushPermission();
-    setPushStatus(res);
-    if (res === 'granted') {
-      await dispatchDevicePushNotification(
-        'เปิดใช้งานการแจ้งเตือน อบต.ตาคลี สำเร็จ',
-        'ระบบจะส่งแจ้งเตือนภารกิจสำคัญและเหตุสาธารณภัยเร่งด่วนไปยังอุปกรณ์นี้ทันที'
-      );
+    try {
+      const res = await requestPushPermission();
+      setPushStatus(res);
+      if (res === 'granted') {
+        await dispatchDevicePushNotification(
+          'เปิดใช้งานการแจ้งเตือน อบต.ตาคลี สำเร็จ',
+          'ระบบจะส่งแจ้งเตือนคำร้องเรียนประจำกองและภารกิจสำคัญไปยังอุปกรณ์นี้ทันที'
+        );
+        notifyFeedback('ok', 'เปิดรับการแจ้งเตือนผ่านเบราว์เซอร์/อุปกรณ์เรียบร้อยแล้ว');
+      } else if (res === 'unsupported') {
+        notifyFeedback('err', 'เบราว์เซอร์หรือโหมดนี้ไม่รองรับการแจ้งเตือน Push Notification');
+      } else {
+        notifyFeedback('err', 'ไม่ได้รับอนุญาตการแจ้งเตือน กรุณาอนุญาตสิทธิ์ Notification ที่การตั้งค่าเบราว์เซอร์');
+      }
+    } catch (err) {
+      notifyFeedback('err', formatAppError(err, 'ไม่สามารถขอสิทธิ์แจ้งเตือนได้'));
     }
   }
 
-  // Computed Analytics
+  // Complaint-specific alerts targeting current department (or all for Admin)
+  const complaintAlerts = useMemo(
+    () => notifications.filter((n) => n.category === 'ร้องเรียน'),
+    [notifications]
+  );
+
+  const unreadComplaintAlerts = useMemo(
+    () => complaintAlerts.filter((n) => !n.readBy.includes(liveStaff.id)),
+    [complaintAlerts, liveStaff.id]
+  );
+
+  // Analytics
   const analytics = useMemo(() => {
     const totalCmp = complaints.length;
     const resolvedCmp = complaints.filter((c) => c.status === 'resolved').length;
@@ -636,7 +734,7 @@ export function StaffWorkspace({
       : 0;
     const pendingDocs = documents.filter((d) => d.status === 'pending').length;
     const pendingLeaves = leaves.filter((l) => l.status === 'pending').length;
-    const unreadAlerts = notifications.filter((n) => !n.readBy.includes(currentStaff.id)).length;
+    const unreadAlerts = notifications.filter((n) => !n.readBy.includes(liveStaff.id)).length;
 
     const deptBreakdown = DEPARTMENTS.map((dept) => {
       const deptComplaints = complaints.filter((c) => c.assignedDepartment === dept);
@@ -645,12 +743,14 @@ export function StaffWorkspace({
       const deptTaskAvg = deptTasks.length
         ? Math.round(deptTasks.reduce((s, t) => s + t.progress, 0) / deptTasks.length)
         : 100;
+      const deptStaffCount = staffDirectory.filter((s) => s.department === dept).length;
       return {
         dept,
         complaintsCount: deptComplaints.length,
         resolvedCount: deptResolved,
         tasksCount: deptTasks.length,
         taskProgress: deptTaskAvg,
+        deptStaffCount,
       };
     });
 
@@ -666,50 +766,92 @@ export function StaffWorkspace({
       unreadAlerts,
       deptBreakdown,
     };
-  }, [complaints, taxes, tasks, documents, leaves, notifications, currentStaff.id]);
+  }, [complaints, taxes, tasks, documents, leaves, notifications, staffDirectory, liveStaff.id]);
 
-  const NAV_ITEMS: { id: StaffModule; label: string; icon: React.ComponentType<{ className?: string }>; badge?: number }[] = [
-    { id: 'dashboard', label: 'Executive Dashboard', icon: LayoutDashboard },
-    {
-      id: 'complaints',
-      label: 'จัดการคำร้องเรียน',
-      icon: MessageSquareWarning,
-      badge: complaints.filter((c) => c.status !== 'resolved').length,
-    },
-    { id: 'tasks', label: 'ติดตามงาน & รายงาน', icon: ClipboardCheck },
-    {
-      id: 'documents',
-      label: 'เอกสาร & อนุมัติออนไลน์',
-      icon: FileCheck2,
-      badge: analytics.pendingDocs,
-    },
-    {
-      id: 'hr',
-      label: 'เจ้าหน้าที่ & การลาออนไลน์',
-      icon: Users,
-      badge: analytics.pendingLeaves,
-    },
-    { id: 'assets', label: 'คลังทรัพย์สินและวัสดุ', icon: Package },
-    { id: 'meetings', label: 'จัดการประชุม & จองห้อง', icon: Calendar },
-    {
-      id: 'alerts_news',
-      label: 'แจ้งเตือนเรียลไทม์ & ข่าว',
-      icon: BellRing,
-      badge: analytics.unreadAlerts,
-    },
-  ];
+  const NAV_ITEMS: {
+    id: StaffModule;
+    label: string;
+    icon: React.ComponentType<{ className?: string }>;
+    badge?: number;
+  }[] = isAdminUser
+    ? [
+        { id: 'dashboard', label: 'Executive Dashboard', icon: LayoutDashboard },
+        {
+          id: 'complaints',
+          label: 'จัดการคำร้องเรียน (ทุกกอง)',
+          icon: MessageSquareWarning,
+          badge: complaints.filter((c) => c.status !== 'resolved').length,
+        },
+        { id: 'tasks', label: 'ติดตามงาน & รายงาน', icon: ClipboardCheck },
+        {
+          id: 'documents',
+          label: 'เอกสาร & อนุมัติออนไลน์',
+          icon: FileCheck2,
+          badge: analytics.pendingDocs,
+        },
+        {
+          id: 'hr',
+          label: 'บุคลากร & การลาออนไลน์',
+          icon: Users,
+          badge: analytics.pendingLeaves,
+        },
+        { id: 'assets', label: 'คลังทรัพย์สินและวัสดุ', icon: Package },
+        { id: 'meetings', label: 'จัดการประชุม & จองห้อง', icon: Calendar },
+        {
+          id: 'alerts',
+          label: 'แจ้งเตือนเรียลไทม์',
+          icon: BellRing,
+          badge: analytics.unreadAlerts,
+        },
+        { id: 'admin', label: 'จัดการข้อมูล & Google Sheet', icon: Database },
+      ]
+    : [
+        { id: 'personal', label: 'ข้อมูลและสถิติของฉัน', icon: IdCard },
+        {
+          id: 'complaints',
+          label: 'แจ้งเตือน & ร้องเรียนประจำกอง',
+          icon: MessageSquareWarning,
+          badge:
+            unreadComplaintAlerts.length > 0
+              ? unreadComplaintAlerts.length
+              : complaints.filter((c) => c.status !== 'resolved').length,
+        },
+        { id: 'tasks', label: 'ภารกิจของฉัน', icon: ClipboardCheck },
+        {
+          id: 'documents',
+          label: 'เอกสารขออนุมัติของฉัน',
+          icon: FileCheck2,
+          badge: analytics.pendingDocs,
+        },
+        {
+          id: 'hr',
+          label: 'สิทธิและยื่นใบลาของฉัน',
+          icon: Users,
+          badge: analytics.pendingLeaves,
+        },
+        { id: 'assets', label: 'คลังทรัพย์สินและวัสดุ', icon: Package },
+        { id: 'meetings', label: 'จองห้องประชุม', icon: Calendar },
+        {
+          id: 'alerts',
+          label: 'แจ้งเตือนประจำกอง',
+          icon: BellRing,
+          badge: analytics.unreadAlerts,
+        },
+      ];
 
   const activeNavLabel = NAV_ITEMS.find((n) => n.id === activeModule)?.label ?? '';
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900 flex">
+    <div className="min-h-screen bg-slate-50 text-slate-900 flex pb-20 lg:pb-0">
       {/* Desktop Sidebar */}
-      <aside className="hidden lg:flex lg:flex-col w-66 bg-[#0F294A] text-white shrink-0 border-r border-[#091B33] no-print">
+      <aside className="hidden lg:flex lg:flex-col w-72 bg-[#0F294A] text-white shrink-0 border-r border-[#091B33] no-print">
         <div className="h-16 px-5 flex items-center gap-3 border-b border-white/10">
           <OfficialLogo size="sm" />
           <div className="min-w-0">
             <div className="text-sm font-bold tracking-tight truncate">อบต.ตาคลี</div>
-            <div className="text-[11px] text-[#D8B44B] truncate">ศูนย์งานเจ้าหน้าที่รวมศูนย์</div>
+            <div className="text-[11px] text-[#D8B44B] truncate">
+              {isAdminUser ? 'ศูนย์ผู้บริหารและผู้ดูแลระบบ' : liveStaff.department}
+            </div>
           </div>
         </div>
 
@@ -722,8 +864,8 @@ export function StaffWorkspace({
                 key={item.id}
                 type="button"
                 onClick={() => setActiveModule(item.id)}
-                className={`w-full flex items-center justify-between gap-2.5 px-3.5 py-2.5 rounded-lg text-sm font-medium transition-colors cursor-pointer ${
-                  active ? 'bg-white text-[#0F294A]' : 'text-slate-200 hover:bg-white/10 hover:text-white'
+                className={`w-full min-h-[44px] flex items-center justify-between gap-2.5 px-3.5 py-2.5 rounded-lg text-sm font-medium transition-colors cursor-pointer ${
+                  active ? 'bg-white text-[#0F294A] font-semibold' : 'text-slate-200 hover:bg-white/10 hover:text-white'
                 }`}
               >
                 <span className="flex items-center gap-2.5 min-w-0">
@@ -747,15 +889,15 @@ export function StaffWorkspace({
         <div className="p-4 border-t border-white/10 space-y-3">
           <PWAInstallButton variant="dark" />
           <div className="bg-white/5 rounded-xl p-3">
-            <div className="text-xs font-semibold text-white truncate">{currentStaff.fullName}</div>
-            <div className="text-[11px] text-slate-300 truncate mt-0.5">{currentStaff.position}</div>
-            <div className="text-[11px] font-mono text-[#D8B44B] truncate mt-1">{currentStaff.gmail}</div>
+            <div className="text-xs font-bold text-white truncate">{liveStaff.fullName}</div>
+            <div className="text-[11px] text-slate-300 truncate mt-0.5">{liveStaff.position}</div>
+            <div className="text-[11px] text-[#D8B44B] truncate mt-0.5">{liveStaff.department}</div>
           </div>
           <div className="flex gap-2">
             <button
               type="button"
               onClick={onSwitchToCitizen}
-              className="flex-1 flex items-center justify-center gap-1.5 py-2 px-2.5 text-xs font-medium bg-white/10 hover:bg-white/20 text-white rounded-lg transition-colors cursor-pointer"
+              className="flex-1 min-h-[40px] flex items-center justify-center gap-1.5 py-2 px-2.5 text-xs font-medium bg-white/10 hover:bg-white/20 text-white rounded-lg transition-colors cursor-pointer"
             >
               <Globe className="w-3.5 h-3.5" />
               <span>หน้าประชาชน</span>
@@ -763,7 +905,7 @@ export function StaffWorkspace({
             <button
               type="button"
               onClick={onLogout}
-              className="flex items-center justify-center gap-1.5 py-2 px-3 text-xs font-medium bg-red-500/20 hover:bg-red-500/30 text-red-100 rounded-lg transition-colors cursor-pointer"
+              className="min-h-[40px] flex items-center justify-center gap-1.5 py-2 px-3 text-xs font-medium bg-red-500/20 hover:bg-red-500/30 text-red-100 rounded-lg transition-colors cursor-pointer"
               title="ออกจากระบบ"
             >
               <LogOut className="w-3.5 h-3.5" />
@@ -780,7 +922,10 @@ export function StaffWorkspace({
             <div className="h-16 px-4 flex items-center justify-between border-b border-white/10">
               <div className="flex items-center gap-2.5">
                 <OfficialLogo size="sm" />
-                <span className="text-sm font-bold">อบต.ตาคลี</span>
+                <div>
+                  <div className="text-sm font-bold">อบต.ตาคลี</div>
+                  <div className="text-[11px] text-[#D8B44B]">{liveStaff.department}</div>
+                </div>
               </div>
               <button type="button" onClick={() => setMobileMenuOpen(false)} className="p-2 text-slate-300">
                 <X className="w-5 h-5" />
@@ -798,8 +943,8 @@ export function StaffWorkspace({
                       setActiveModule(item.id);
                       setMobileMenuOpen(false);
                     }}
-                    className={`w-full flex items-center justify-between px-3 py-2.5 rounded-lg text-sm font-medium ${
-                      active ? 'bg-white text-[#0F294A]' : 'text-slate-200 hover:bg-white/10'
+                    className={`w-full min-h-[44px] flex items-center justify-between px-3 py-2.5 rounded-lg text-sm font-medium ${
+                      active ? 'bg-white text-[#0F294A] font-semibold' : 'text-slate-200 hover:bg-white/10'
                     }`}
                   >
                     <span className="flex items-center gap-2.5">
@@ -819,16 +964,16 @@ export function StaffWorkspace({
                 <button
                   type="button"
                   onClick={onSwitchToCitizen}
-                  className="flex-1 py-2 text-xs font-medium bg-white/10 rounded-lg"
+                  className="flex-1 min-h-[44px] py-2 text-xs font-medium bg-white/10 rounded-lg"
                 >
                   หน้าประชาชน
                 </button>
                 <button
                   type="button"
                   onClick={onLogout}
-                  className="py-2 px-3 text-xs font-medium bg-red-500/20 rounded-lg"
+                  className="min-h-[44px] py-2 px-4 text-xs font-medium bg-red-500/20 rounded-lg"
                 >
-                  ออก
+                  ออกจากระบบ
                 </button>
               </div>
             </div>
@@ -843,28 +988,30 @@ export function StaffWorkspace({
             <button
               type="button"
               onClick={() => setMobileMenuOpen(true)}
-              className="lg:hidden p-2 text-slate-700 hover:bg-slate-100 rounded-lg"
+              className="lg:hidden min-h-[44px] min-w-[44px] flex items-center justify-center text-slate-700 hover:bg-slate-100 rounded-lg"
               aria-label="เปิดเมนู"
             >
               <Menu className="w-5 h-5" />
             </button>
             <div className="text-sm text-slate-500 flex items-center gap-2 truncate">
-              <span className="hidden sm:inline">ศูนย์งานเจ้าหน้าที่ อบต.ตาคลี</span>
+              <span className="hidden sm:inline">
+                {isAdminUser ? 'ศูนย์ผู้ดูแลระบบ อบต.ตาคลี' : liveStaff.department}
+              </span>
               <span className="hidden sm:inline" aria-hidden="true">/</span>
-              <span className="font-semibold text-[#0F294A] truncate">{activeNavLabel}</span>
+              <span className="font-bold text-[#0F294A] truncate">{activeNavLabel}</span>
             </div>
           </div>
 
-          <div className="flex items-center gap-3 shrink-0">
+          <div className="flex items-center gap-2 sm:gap-3 shrink-0">
             <button
               type="button"
-              onClick={() => setActiveModule('alerts_news')}
-              className="relative inline-flex items-center gap-2 px-3 py-2 text-xs font-medium text-slate-700 hover:text-[#0F294A] border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors cursor-pointer"
+              onClick={() => setActiveModule('alerts')}
+              className="min-h-[40px] relative inline-flex items-center gap-2 px-3 py-1.5 text-xs font-medium text-slate-700 hover:text-[#0F294A] border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors cursor-pointer"
             >
               <Bell className="w-4 h-4 text-[#0F294A]" />
               <span className="hidden sm:inline">แจ้งเตือน</span>
               {analytics.unreadAlerts > 0 && (
-                <span className="px-1.5 py-0.5 text-[11px] font-mono font-semibold bg-[#0F294A] text-white rounded tabular-nums">
+                <span className="px-1.5 py-0.5 text-[11px] font-mono font-bold bg-[#C59B27] text-[#091B33] rounded tabular-nums">
                   {analytics.unreadAlerts}
                 </span>
               )}
@@ -875,7 +1022,7 @@ export function StaffWorkspace({
               className="hidden sm:inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-[#0F294A] border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap cursor-pointer"
             >
               <Globe className="w-3.5 h-3.5" />
-              <span>สลับไปหน้าประชาชน</span>
+              <span>หน้าประชาชน</span>
             </button>
           </div>
         </header>
@@ -898,34 +1045,260 @@ export function StaffWorkspace({
         )}
 
         <main className="flex-1 p-4 sm:p-8 max-w-7xl w-full mx-auto space-y-6">
-          {/* MODULE 1: EXECUTIVE DASHBOARD */}
-          {activeModule === 'dashboard' && (
+          {/* MODULE 0: REGULAR STAFF PERSONAL OVERVIEW (STRICT ISOLATION) */}
+          {activeModule === 'personal' && !isAdminUser && (
+            <div className="space-y-6">
+              <div className="bg-[#0F294A] text-white rounded-2xl p-6 sm:p-7 border border-[#091B33] flex flex-col md:flex-row md:items-center justify-between gap-5">
+                <div className="flex items-start sm:items-center gap-4">
+                  <OfficialLogo size="lg" />
+                  <div>
+                    <div className="text-xs font-semibold text-[#D8B44B]">
+                      ข้อมูลส่วนบุคคลและสถิติการปฏิบัติงานเฉพาะตัว · {liveStaff.employeeCode}
+                    </div>
+                    <h1 className="text-xl sm:text-2xl font-bold mt-1">{liveStaff.fullName}</h1>
+                    <p className="text-xs sm:text-sm text-slate-200 mt-0.5">
+                      {liveStaff.position} · สังกัด {liveStaff.department}
+                    </p>
+                  </div>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleEnablePush()}
+                    className="min-h-[44px] inline-flex items-center gap-2 px-4 py-2 bg-[#C59B27] hover:bg-[#D8B44B] text-[#091B33] text-xs font-bold rounded-lg cursor-pointer"
+                  >
+                    <Smartphone className="w-4 h-4" />
+                    <span>
+                      {pushStatus === 'granted' ? 'เปิดรับแจ้งเตือนบนมือถือแล้ว' : 'เปิดแจ้งเตือนร้องเรียนประจำกอง'}
+                    </span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Department Complaint Alert Banner */}
+              {unreadComplaintAlerts.length > 0 && (
+                <div className="bg-amber-50 border border-[#C59B27] rounded-2xl p-5 space-y-3">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 text-sm font-bold text-[#0F294A]">
+                      <BellRing className="w-5 h-5 text-[#9E7B16]" />
+                      <span>
+                        แจ้งเตือนคำร้องเรียนใหม่สำหรับ {liveStaff.department} ({unreadComplaintAlerts.length} เรื่อง)
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setActiveModule('complaints')}
+                      className="min-h-[40px] px-4 py-1.5 bg-[#0F294A] text-white text-xs font-semibold rounded-lg cursor-pointer"
+                    >
+                      เปิดจัดการคำร้องเรียนประจำกอง
+                    </button>
+                  </div>
+                  <div className="space-y-2">
+                    {unreadComplaintAlerts.slice(0, 3).map((ntf) => (
+                      <div
+                        key={ntf.id}
+                        className="bg-white border border-amber-200 rounded-xl p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                      >
+                        <div>
+                          <div className="text-xs font-bold text-[#0F294A]">{ntf.title}</div>
+                          <div className="text-xs text-slate-600 mt-0.5">{ntf.message}</div>
+                          <div className="text-[11px] font-mono text-slate-400 mt-1">
+                            {formatThaiDateTime(ntf.createdAt)}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void handleMarkNotificationRead(ntf)}
+                          className="min-h-[40px] px-3.5 py-1.5 border border-[#0F294A] text-[#0F294A] hover:bg-[#0F294A] hover:text-white text-xs font-semibold rounded-lg shrink-0 cursor-pointer"
+                        >
+                          รับทราบแจ้งเตือน
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Personal KPIs Only */}
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+                <div className="bg-white border border-slate-200 rounded-xl p-5">
+                  <div className="text-xs font-medium text-slate-500">วันลาพักผ่อนคงเหลือของฉัน</div>
+                  <div className="mt-2 text-2xl font-bold text-[#0F294A] tabular-nums">
+                    {liveStaff.leaveQuotaAnnual - liveStaff.leaveUsedAnnual} / {liveStaff.leaveQuotaAnnual} วัน
+                  </div>
+                  <div className="mt-1 text-xs text-slate-500">ใช้ไป {liveStaff.leaveUsedAnnual} วัน</div>
+                </div>
+                <div className="bg-white border border-slate-200 rounded-xl p-5">
+                  <div className="text-xs font-medium text-slate-500">วันลากิจคงเหลือของฉัน</div>
+                  <div className="mt-2 text-2xl font-bold text-[#0F294A] tabular-nums">
+                    {liveStaff.leaveQuotaPersonal - liveStaff.leaveUsedPersonal} / {liveStaff.leaveQuotaPersonal} วัน
+                  </div>
+                  <div className="mt-1 text-xs text-slate-500">ใช้ไป {liveStaff.leaveUsedPersonal} วัน</div>
+                </div>
+                <div className="bg-white border border-slate-200 rounded-xl p-5">
+                  <div className="text-xs font-medium text-slate-500">ภารกิจความรับผิดชอบของฉัน</div>
+                  <div className="mt-2 text-2xl font-bold text-[#0F294A] tabular-nums">
+                    {tasks.length} งาน ({analytics.avgTaskProgress}%)
+                  </div>
+                  <div className="mt-1 text-xs text-slate-500">ความคืบหน้าเฉลี่ยของฉัน</div>
+                </div>
+                <div className="bg-white border border-slate-200 rounded-xl p-5">
+                  <div className="text-xs font-medium text-slate-500">คำร้องเรียนของ {liveStaff.department}</div>
+                  <div className="mt-2 text-2xl font-bold text-[#9E7B16] tabular-nums">
+                    {complaints.filter((c) => c.status !== 'resolved').length} เรื่องรอจัดการ
+                  </div>
+                  <div className="mt-1 text-xs text-slate-500">ทั้งหมด {complaints.length} เรื่องในกอง</div>
+                </div>
+              </div>
+
+              {/* Personal Profile Card (Private to self) */}
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+                <div className="lg:col-span-6 bg-white border border-slate-200 rounded-2xl p-6 space-y-4">
+                  <div className="flex items-center gap-2 text-base font-bold text-[#0F294A]">
+                    <UserCheck className="w-5 h-5 text-[#9E7B16]" />
+                    <span>ข้อมูลทะเบียนประวัติส่วนบุคคล</span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm">
+                    <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl">
+                      <div className="text-xs text-slate-500">รหัสบุคลากร</div>
+                      <div className="font-mono font-bold text-[#0F294A] mt-0.5">{liveStaff.employeeCode}</div>
+                    </div>
+                    <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl">
+                      <div className="text-xs text-slate-500">เลขประจำตัวประชาชน</div>
+                      <div className="font-mono font-semibold text-slate-800 mt-0.5">
+                        {liveStaff.nationalIdMasked || 'ยืนยันแล้ว'}
+                      </div>
+                    </div>
+                    <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl">
+                      <div className="text-xs text-slate-500">บัญชี Gmail</div>
+                      <div className="font-mono text-xs text-slate-800 mt-0.5 break-all">{liveStaff.gmail}</div>
+                    </div>
+                    <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl">
+                      <div className="text-xs text-slate-500">วันที่เริ่มปฏิบัติงาน</div>
+                      <div className="font-medium text-slate-800 mt-0.5">
+                        {liveStaff.joinedDate ? formatThaiDate(liveStaff.joinedDate) : '-'}
+                      </div>
+                    </div>
+                  </div>
+
+                  <form onSubmit={handleSaveOwnPhone} className="pt-2 border-t border-slate-200 space-y-2">
+                    <label className="block text-xs font-semibold text-slate-700">
+                      เบอร์โทรศัพท์ติดต่อส่วนตัวของฉัน
+                    </label>
+                    <div className="flex gap-2">
+                      <div className="relative flex-1">
+                        <Phone className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                        <input
+                          type="tel"
+                          value={ownPhone}
+                          onChange={(e) => setOwnPhone(e.target.value)}
+                          placeholder="08x-xxx-xxxx"
+                          className="w-full min-h-[44px] pl-9 pr-3 py-2 text-sm border border-slate-300 rounded-lg font-mono"
+                        />
+                      </div>
+                      <button
+                        type="submit"
+                        disabled={savingPhone}
+                        className="min-h-[44px] px-4 py-2 bg-[#0F294A] hover:bg-[#163A66] text-white text-xs font-semibold rounded-lg cursor-pointer"
+                      >
+                        {savingPhone ? 'กำลังบันทึก...' : 'บันทึกเบอร์โทร'}
+                      </button>
+                    </div>
+                  </form>
+                </div>
+
+                <div className="lg:col-span-6 bg-white border border-slate-200 rounded-2xl p-6 space-y-4">
+                  <div className="flex items-center justify-between">
+                    <h2 className="text-base font-bold text-[#0F294A]">คำขอและเอกสารล่าสุดของฉัน</h2>
+                    <button
+                      type="button"
+                      onClick={() => setActiveModule('hr')}
+                      className="text-xs font-semibold text-[#0F294A] hover:underline cursor-pointer"
+                    >
+                      ยื่นใบลาออนไลน์
+                    </button>
+                  </div>
+                  <div className="space-y-2.5">
+                    {leaves.slice(0, 3).map((lv) => (
+                      <div key={lv.id} className="p-3.5 rounded-xl border border-slate-200 bg-slate-50 flex items-center justify-between gap-2">
+                        <div>
+                          <div className="text-sm font-semibold text-slate-900">
+                            {lv.leaveType} ({lv.days} วัน)
+                          </div>
+                          <div className="text-xs text-slate-500">
+                            {formatThaiDate(lv.startDate)} – {formatThaiDate(lv.endDate)}
+                          </div>
+                        </div>
+                        <span className="text-xs font-semibold text-[#0F294A]">
+                          {lv.status === 'approved' ? 'อนุมัติแล้ว' : lv.status === 'rejected' ? 'ไม่อนุมัติ' : 'รออนุมัติ'}
+                        </span>
+                      </div>
+                    ))}
+                    {documents.slice(0, 3).map((docItem) => (
+                      <div key={docItem.id} className="p-3.5 rounded-xl border border-slate-200 bg-white flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="text-xs font-mono font-semibold text-[#0F294A]">{docItem.docNumber}</div>
+                          <div className="text-sm font-semibold text-slate-900 truncate">{docItem.title}</div>
+                        </div>
+                        <span className="text-xs font-semibold text-slate-600 shrink-0">
+                          {docItem.status === 'approved'
+                            ? 'อนุมัติแล้ว'
+                            : docItem.status === 'returned'
+                              ? 'ส่งกลับแก้ไข'
+                              : docItem.status === 'rejected'
+                                ? 'ไม่อนุมัติ'
+                                : 'รอพิจารณา'}
+                        </span>
+                      </div>
+                    ))}
+                    {leaves.length === 0 && documents.length === 0 && (
+                      <div className="py-8 text-center text-sm text-slate-500">
+                        ยังไม่มีรายการยื่นใบลาหรือเอกสารขออนุมัติของคุณ
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* MODULE 1: EXECUTIVE DASHBOARD (ADMIN ONLY) */}
+          {activeModule === 'dashboard' && isAdminUser && (
             <div className="space-y-6">
               <div className="bg-[#0F294A] text-white rounded-2xl p-6 sm:p-7 flex flex-col sm:flex-row sm:items-center justify-between gap-4 border border-[#091B33]">
                 <div className="flex items-center gap-4">
                   <OfficialLogo size="lg" />
                   <div>
-                    <div className="text-xs text-[#D8B44B] font-medium">
-                      Executive Information Dashboard · องค์การบริหารส่วนตำบลตาคลี
+                    <div className="text-xs text-[#D8B44B] font-semibold">
+                      Executive Dashboard (เฉพาะผู้บริหาร / Admin) · องค์การบริหารส่วนตำบลตาคลี
                     </div>
                     <h1 className="text-xl sm:text-2xl font-bold mt-1">
-                      ภาพรวมการบริหารราชการและบริการประชาชนแบบรวมศูนย์
+                      สถิติภาพรวมสำหรับผู้บริหารและการตัดสินใจ
                     </h1>
                     <p className="text-xs text-slate-300 mt-1">
-                      ผู้ใช้งานปัจจุบัน: {currentStaff.fullName} ({currentStaff.position})
+                      ผู้ใช้งานปัจจุบัน: {liveStaff.fullName} · บุคลากรในระบบทั้งหมด {staffDirectory.length} นาย
                     </p>
                   </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setActiveModule('tasks');
-                    setShowAutoReport(true);
-                  }}
-                  className="px-4 py-2.5 bg-[#C59B27] hover:bg-[#D8B44B] text-[#091B33] text-sm font-bold rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  ดูรายงานสรุปอัตโนมัติ
-                </button>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveModule('tasks');
+                      setShowAutoReport(true);
+                    }}
+                    className="min-h-[44px] px-4 py-2.5 bg-[#C59B27] hover:bg-[#D8B44B] text-[#091B33] text-sm font-bold rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+                  >
+                    ดูรายงานสรุปอัตโนมัติ
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveModule('admin')}
+                    className="min-h-[44px] px-4 py-2.5 bg-white/10 hover:bg-white/20 text-white text-sm font-semibold rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+                  >
+                    จัดการข้อมูลบุคลากร
+                  </button>
+                </div>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -934,7 +1307,7 @@ export function StaffWorkspace({
                   <div className="mt-2 text-2xl font-bold text-[#0F294A] tabular-nums">
                     {analytics.resolveRate}% ({analytics.resolvedCmp}/{analytics.totalCmp})
                   </div>
-                  <div className="mt-1 text-xs text-slate-500">เชื่อมต่อ Cloud Firestore</div>
+                  <div className="mt-1 text-xs text-slate-500">คงค้าง {analytics.totalCmp - analytics.resolvedCmp} เรื่อง</div>
                 </div>
                 <div className="bg-white border border-slate-200 rounded-xl p-5">
                   <div className="text-xs font-medium text-slate-500">รายรับภาษีออนไลน์ที่จัดเก็บแล้ว</div>
@@ -946,16 +1319,16 @@ export function StaffWorkspace({
                   </div>
                 </div>
                 <div className="bg-white border border-slate-200 rounded-xl p-5">
-                  <div className="text-xs font-medium text-slate-500">ความคืบหน้าภารกิจภายในเฉลี่ย</div>
+                  <div className="text-xs font-medium text-slate-500">บุคลากรที่ยืนยันสิทธิ์ในระบบ</div>
                   <div className="mt-2 text-2xl font-bold text-[#0F294A] tabular-nums">
-                    {analytics.avgTaskProgress}%
+                    {staffDirectory.length} คน
                   </div>
                   <div className="mt-1 text-xs text-slate-500 tabular-nums">
-                    จากภารกิจทั้งหมด {tasks.length} โครงการ/งาน
+                    ความคืบหน้างานเฉลี่ย {analytics.avgTaskProgress}%
                   </div>
                 </div>
                 <div className="bg-white border border-slate-200 rounded-xl p-5">
-                  <div className="text-xs font-medium text-slate-500">เรื่องรออนุมัติ (เอกสาร & การลา)</div>
+                  <div className="text-xs font-medium text-slate-500">เรื่องรออนุมัติจากผู้บริหาร</div>
                   <div className="mt-2 text-2xl font-bold text-[#9E7B16] tabular-nums">
                     {analytics.pendingDocs + analytics.pendingLeaves} รายการ
                   </div>
@@ -968,19 +1341,19 @@ export function StaffWorkspace({
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
                 <div className="lg:col-span-7 bg-white border border-slate-200 rounded-2xl p-6">
                   <h2 className="text-base font-bold text-[#0F294A]">
-                    ประสิทธิภาพการดำเนินงานแยกตามส่วนราชการ
+                    สถิติภาระงานและคำร้องเรียนแยกตามกอง / ส่วนราชการ
                   </h2>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    เปรียบเทียบภาระงานร้องเรียนและความคืบหน้าภารกิจของแต่ละกอง
+                    ติดตามการแก้ปัญหาประชาชนและจำนวนบุคลากรในแต่ละกอง
                   </p>
 
                   <div className="mt-5 space-y-4">
                     {analytics.deptBreakdown.map((row) => (
                       <div key={row.dept} className="space-y-1.5 pb-3 border-b border-slate-100 last:border-0">
-                        <div className="flex items-center justify-between text-sm">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
                           <span className="font-semibold text-slate-800">{row.dept}</span>
                           <span className="text-xs text-slate-600 tabular-nums">
-                            ร้องเรียนปิดแล้ว {row.resolvedCount}/{row.complaintsCount} · งานภายใน {row.taskProgress}%
+                            บุคลากร {row.deptStaffCount} · ร้องเรียนปิดแล้ว {row.resolvedCount}/{row.complaintsCount} · งาน {row.taskProgress}%
                           </span>
                         </div>
                         <div className="h-2.5 bg-slate-100 rounded-full overflow-hidden">
@@ -1031,7 +1404,7 @@ export function StaffWorkspace({
                                   setActiveModule('documents');
                                   setDecidingDoc(docItem);
                                 }}
-                                className="px-3 py-1 bg-[#0F294A] text-white text-xs font-semibold rounded-lg cursor-pointer"
+                                className="px-3 py-1.5 bg-[#0F294A] text-white text-xs font-semibold rounded-lg cursor-pointer"
                               >
                                 พิจารณาอนุมัติ
                               </button>
@@ -1072,23 +1445,58 @@ export function StaffWorkspace({
             </div>
           )}
 
-          {/* MODULE 2: CENTRALIZED COMPLAINT MANAGEMENT */}
+          {/* MODULE 2: DEPARTMENT-SCOPED COMPLAINT ALERTS & MANAGEMENT */}
           {activeModule === 'complaints' && (
             <div className="space-y-6">
-              <div className="bg-white border border-slate-200 rounded-2xl p-6 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+              {unreadComplaintAlerts.length > 0 && (
+                <div className="bg-amber-50 border border-[#C59B27] rounded-2xl p-5 space-y-3">
+                  <div className="flex items-center gap-2 text-sm font-bold text-[#0F294A]">
+                    <BellRing className="w-5 h-5 text-[#9E7B16]" />
+                    <span>
+                      การแจ้งเตือนคำร้องเรียนใหม่สำหรับ {isAdminUser ? 'ทุกกอง' : liveStaff.department} ({unreadComplaintAlerts.length})
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    {unreadComplaintAlerts.slice(0, 4).map((ntf) => (
+                      <div
+                        key={ntf.id}
+                        className="bg-white border border-amber-200 rounded-xl p-3.5 flex items-start justify-between gap-3"
+                      >
+                        <div className="min-w-0">
+                          <div className="text-xs font-bold text-[#0F294A]">{ntf.title}</div>
+                          <div className="text-xs text-slate-600 mt-0.5">{ntf.message}</div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void handleMarkNotificationRead(ntf)}
+                          className="px-3 py-1.5 border border-[#0F294A] text-[#0F294A] hover:bg-[#0F294A] hover:text-white text-xs font-semibold rounded-lg shrink-0 cursor-pointer"
+                        >
+                          รับทราบ
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
                 <div>
                   <h2 className="text-xl font-bold text-[#0F294A]">
-                    ศูนย์บริหารจัดการคำร้องเรียนและข้อมูลประชาชนแบบรวมศูนย์
+                    {isAdminUser
+                      ? 'ศูนย์บริหารจัดการคำร้องเรียน (ทุกส่วนราชการ)'
+                      : `เรื่องร้องเรียนประจำ ${liveStaff.department}`}
                   </h2>
                   <p className="text-sm text-slate-600 mt-1">
-                    รับเรื่องจากประชาชนโดยตรง มอบหมายกองรับผิดชอบ และอัปเดตผลแบบเรียลไทม์
+                    {isAdminUser
+                      ? 'ติดตามและมอบหมายคำร้องเรียนจากประชาชนทุกกองแบบเรียลไทม์'
+                      : 'แสดงเฉพาะคำร้องเรียนที่เกี่ยวข้องกับกองของคุณ พร้อมระบบแจ้งเตือนทันทีเมื่อมีเรื่องใหม่หรือการส่งต่อ'}
                   </p>
                 </div>
                 <div className="flex flex-wrap gap-2">
                   <select
                     value={cmpFilterStatus}
                     onChange={(e) => setCmpFilterStatus(e.target.value as 'all' | ComplaintStatus)}
-                    className="px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                    className="min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
                   >
                     <option value="all">ทุกสถานะ</option>
                     <option value="received">รับเรื่องแล้ว</option>
@@ -1096,52 +1504,60 @@ export function StaffWorkspace({
                     <option value="in_progress">กำลังดำเนินการ</option>
                     <option value="resolved">เสร็จสิ้น</option>
                   </select>
-                  <select
-                    value={cmpFilterDept}
-                    onChange={(e) => setCmpFilterDept(e.target.value as 'all' | DepartmentName)}
-                    className="px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
-                  >
-                    <option value="all">ทุกหน่วยงาน</option>
-                    {DEPARTMENTS.map((d) => (
-                      <option key={d} value={d}>
-                        {d}
-                      </option>
-                    ))}
-                  </select>
+                  {isAdminUser && (
+                    <select
+                      value={cmpFilterDept}
+                      onChange={(e) => setCmpFilterDept(e.target.value as 'all' | DepartmentName)}
+                      className="min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                    >
+                      <option value="all">ทุกหน่วยงาน</option>
+                      {DEPARTMENTS.map((d) => (
+                        <option key={d} value={d}>
+                          {d}
+                        </option>
+                      ))}
+                    </select>
+                  )}
                 </div>
               </div>
 
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
                 <div className="lg:col-span-7 bg-white border border-slate-200 rounded-2xl overflow-hidden">
                   <div className="divide-y divide-slate-200 max-h-[620px] overflow-y-auto">
-                    {filteredComplaints.map((c) => {
-                      const active = selectedCmp?.id === c.id;
-                      return (
-                        <button
-                          key={c.id}
-                          type="button"
-                          onClick={() => selectComplaintForEdit(c)}
-                          className={`w-full text-left p-4 transition-colors cursor-pointer ${
-                            active ? 'bg-[#0F294A]/5' : 'hover:bg-slate-50'
-                          }`}
-                        >
-                          <div className="flex items-center justify-between text-xs text-slate-500">
-                            <span className="font-mono font-bold text-[#0F294A] tabular-nums">
-                              {c.trackingCode} · {c.category}
-                            </span>
-                            <span className="font-semibold text-slate-700">{COMPLAINT_STATUS_TH[c.status]}</span>
-                          </div>
-                          <div className="mt-1.5 text-sm font-semibold text-slate-900">{c.title}</div>
-                          <div className="mt-1.5 text-xs text-slate-600 flex flex-wrap items-center gap-2">
-                            <span>
-                              ผู้แจ้ง: {c.reporterName} ({c.reporterPhone})
-                            </span>
-                            <span aria-hidden="true">·</span>
-                            <span>{c.village}</span>
-                          </div>
-                        </button>
-                      );
-                    })}
+                    {filteredComplaints.length === 0 ? (
+                      <div className="p-8 text-center text-sm text-slate-500">
+                        ยังไม่มีเรื่องร้องเรียนในหมวดหมู่ที่เลือก
+                      </div>
+                    ) : (
+                      filteredComplaints.map((c) => {
+                        const active = selectedCmp?.id === c.id;
+                        return (
+                          <button
+                            key={c.id}
+                            type="button"
+                            onClick={() => selectComplaintForEdit(c)}
+                            className={`w-full text-left p-4 transition-colors cursor-pointer ${
+                              active ? 'bg-[#0F294A]/5' : 'hover:bg-slate-50'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between text-xs text-slate-500">
+                              <span className="font-mono font-bold text-[#0F294A] tabular-nums">
+                                {c.trackingCode} · {c.category}
+                              </span>
+                              <span className="font-semibold text-slate-700">{COMPLAINT_STATUS_TH[c.status]}</span>
+                            </div>
+                            <div className="mt-1.5 text-sm font-semibold text-slate-900">{c.title}</div>
+                            <div className="mt-1.5 text-xs text-slate-600 flex flex-wrap items-center gap-2">
+                              <span>
+                                ผู้แจ้ง: {c.reporterName} ({c.reporterPhone})
+                              </span>
+                              <span aria-hidden="true">·</span>
+                              <span>{c.village}</span>
+                            </div>
+                          </button>
+                        );
+                      })
+                    )}
                   </div>
                 </div>
 
@@ -1171,7 +1587,7 @@ export function StaffWorkspace({
                         <select
                           value={editCmpStatus}
                           onChange={(e) => setEditCmpStatus(e.target.value as ComplaintStatus)}
-                          className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                          className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
                         >
                           <option value="received">1. รับเรื่องแล้ว</option>
                           <option value="assigned">2. มอบหมายหน่วยงาน</option>
@@ -1182,12 +1598,12 @@ export function StaffWorkspace({
 
                       <div>
                         <label className="block text-xs font-semibold text-slate-700 mb-1">
-                          กอง/ฝ่ายที่รับผิดชอบ
+                          กอง/ฝ่ายที่รับผิดชอบ (เปลี่ยนกองจะแจ้งเตือนกองปลายทางทันที)
                         </label>
                         <select
                           value={editCmpDept}
                           onChange={(e) => setEditCmpDept(e.target.value as DepartmentName)}
-                          className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                          className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
                         >
                           {DEPARTMENTS.map((d) => (
                             <option key={d} value={d}>
@@ -1206,7 +1622,7 @@ export function StaffWorkspace({
                           value={editCmpOfficer}
                           onChange={(e) => setEditCmpOfficer(e.target.value)}
                           placeholder="ระบุชื่อเจ้าหน้าที่ผู้ปฏิบัติงาน"
-                          className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                          className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg"
                         />
                       </div>
 
@@ -1225,7 +1641,7 @@ export function StaffWorkspace({
 
                       <button
                         type="submit"
-                        className="w-full py-2.5 px-4 bg-[#0F294A] hover:bg-[#163A66] text-white text-sm font-semibold rounded-lg transition-colors cursor-pointer"
+                        className="w-full min-h-[44px] py-2.5 px-4 bg-[#0F294A] hover:bg-[#163A66] text-white text-sm font-semibold rounded-lg transition-colors cursor-pointer"
                       >
                         บันทึกและอัปเดตสถานะเรียลไทม์
                       </button>
@@ -1240,40 +1656,46 @@ export function StaffWorkspace({
             </div>
           )}
 
-          {/* MODULE 3: INTERNAL TASKS & AUTO PERFORMANCE REPORT */}
+          {/* MODULE 3: TASKS (ADMIN SEES ALL + EXEC REPORT; STAFF SEES OWN) */}
           {activeModule === 'tasks' && (
             <div className="space-y-6">
               <div className="bg-white border border-slate-200 rounded-2xl p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4 no-print">
                 <div>
                   <h2 className="text-xl font-bold text-[#0F294A]">
-                    ระบบติดตามงานภายในองค์กรและสรุปรายงานอัตโนมัติ
+                    {isAdminUser
+                      ? 'ระบบติดตามงานภายในองค์กรและสรุปรายงานอัตโนมัติ'
+                      : `ภารกิจและงานที่ได้รับมอบหมายของฉัน (${liveStaff.fullName})`}
                   </h2>
                   <p className="text-sm text-slate-600 mt-1">
-                    ติดตามความคืบหน้าภารกิจรายกอง และประมวลผลรายงานผลการปฏิบัติงานทันที
+                    {isAdminUser
+                      ? 'ติดตามความคืบหน้าภารกิจรายกอง และประมวลผลรายงานผลการปฏิบัติงานทันที'
+                      : 'แสดงเฉพาะงานและภารกิจที่คุณเป็นผู้รับผิดชอบ อัปเดตความคืบหน้าได้ทันที'}
                   </p>
                 </div>
                 <div className="flex flex-wrap gap-2.5">
-                  <button
-                    type="button"
-                    onClick={() => setShowAutoReport((v) => !v)}
-                    className="inline-flex items-center gap-2 px-4 py-2.5 bg-[#C59B27] hover:bg-[#D8B44B] text-[#091B33] text-sm font-bold rounded-lg transition-colors cursor-pointer"
-                  >
-                    <FileSpreadsheet className="w-4 h-4" />
-                    <span>{showAutoReport ? 'ซ่อนรายงานสรุป' : 'สร้างรายงานสรุปอัตโนมัติ'}</span>
-                  </button>
+                  {isAdminUser && (
+                    <button
+                      type="button"
+                      onClick={() => setShowAutoReport((v) => !v)}
+                      className="min-h-[44px] inline-flex items-center gap-2 px-4 py-2.5 bg-[#C59B27] hover:bg-[#D8B44B] text-[#091B33] text-sm font-bold rounded-lg transition-colors cursor-pointer"
+                    >
+                      <FileSpreadsheet className="w-4 h-4" />
+                      <span>{showAutoReport ? 'ซ่อนรายงานสรุป' : 'สร้างรายงานสรุปอัตโนมัติ'}</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => setShowNewTask((v) => !v)}
-                    className="inline-flex items-center gap-2 px-4 py-2.5 bg-[#0F294A] hover:bg-[#163A66] text-white text-sm font-semibold rounded-lg transition-colors cursor-pointer"
+                    className="min-h-[44px] inline-flex items-center gap-2 px-4 py-2.5 bg-[#0F294A] hover:bg-[#163A66] text-white text-sm font-semibold rounded-lg transition-colors cursor-pointer"
                   >
                     <Plus className="w-4 h-4" />
-                    <span>มอบหมายงานใหม่</span>
+                    <span>{isAdminUser ? 'มอบหมายงานใหม่' : 'บันทึกงานใหม่ของฉัน'}</span>
                   </button>
                 </div>
               </div>
 
-              {showAutoReport && (
-                <div className="bg-white border border-slate-300 rounded-2xl p-8 space-y-6">
+              {isAdminUser && showAutoReport && (
+                <div className="bg-white border border-slate-300 rounded-2xl p-6 sm:p-8 space-y-6">
                   <div className="flex items-start justify-between border-b border-slate-200 pb-5">
                     <div className="flex items-center gap-4">
                       <OfficialLogo size="lg" />
@@ -1357,7 +1779,7 @@ export function StaffWorkspace({
                   onSubmit={handleCreateTask}
                   className="bg-white border border-slate-200 rounded-2xl p-6 space-y-4 no-print"
                 >
-                  <h3 className="text-base font-bold text-[#0F294A]">เพิ่มภารกิจภายในองค์กร</h3>
+                  <h3 className="text-base font-bold text-[#0F294A]">เพิ่มภารกิจ</h3>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                     <div className="sm:col-span-2">
                       <label className="block text-xs font-medium text-slate-700 mb-1">ชื่องาน / โครงการ</label>
@@ -1367,23 +1789,25 @@ export function StaffWorkspace({
                         maxLength={200}
                         value={newTaskTitle}
                         onChange={(e) => setNewTaskTitle(e.target.value)}
-                        className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                        className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg"
                       />
                     </div>
-                    <div>
-                      <label className="block text-xs font-medium text-slate-700 mb-1">หน่วยงานรับผิดชอบ</label>
-                      <select
-                        value={newTaskDept}
-                        onChange={(e) => setNewTaskDept(e.target.value as DepartmentName)}
-                        className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
-                      >
-                        {DEPARTMENTS.map((d) => (
-                          <option key={d} value={d}>
-                            {d}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
+                    {isAdminUser && (
+                      <div>
+                        <label className="block text-xs font-medium text-slate-700 mb-1">หน่วยงานรับผิดชอบ</label>
+                        <select
+                          value={newTaskDept}
+                          onChange={(e) => setNewTaskDept(e.target.value as DepartmentName)}
+                          className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                        >
+                          {DEPARTMENTS.map((d) => (
+                            <option key={d} value={d}>
+                              {d}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
                     <div className="grid grid-cols-2 gap-3">
                       <div>
                         <label className="block text-xs font-medium text-slate-700 mb-1">กำหนดแล้วเสร็จ</label>
@@ -1391,7 +1815,7 @@ export function StaffWorkspace({
                           type="date"
                           value={newTaskDue}
                           onChange={(e) => setNewTaskDue(e.target.value)}
-                          className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                          className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg"
                         />
                       </div>
                       <div>
@@ -1399,7 +1823,7 @@ export function StaffWorkspace({
                         <select
                           value={newTaskPriority}
                           onChange={(e) => setNewTaskPriority(e.target.value as 'low' | 'medium' | 'high')}
-                          className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                          className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
                         >
                           <option value="low">ปกติ</option>
                           <option value="medium">ปานกลาง</option>
@@ -1422,13 +1846,13 @@ export function StaffWorkspace({
                     <button
                       type="button"
                       onClick={() => setShowNewTask(false)}
-                      className="px-4 py-2 border border-slate-300 text-sm rounded-lg cursor-pointer"
+                      className="min-h-[44px] px-4 py-2 border border-slate-300 text-sm rounded-lg cursor-pointer"
                     >
                       ยกเลิก
                     </button>
                     <button
                       type="submit"
-                      className="px-5 py-2 bg-[#0F294A] text-white text-sm font-semibold rounded-lg cursor-pointer"
+                      className="min-h-[44px] px-5 py-2 bg-[#0F294A] text-white text-sm font-semibold rounded-lg cursor-pointer"
                     >
                       บันทึกภารกิจ
                     </button>
@@ -1437,69 +1861,75 @@ export function StaffWorkspace({
               )}
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4 no-print">
-                {tasks.map((task) => (
-                  <div
-                    key={task.id}
-                    className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col justify-between gap-4"
-                  >
-                    <div>
-                      <div className="flex items-center justify-between text-xs text-slate-500">
-                        <span className="font-mono font-semibold text-[#0F294A] tabular-nums">
-                          {task.code} · {task.department}
-                        </span>
-                        <span className="tabular-nums">กำหนดส่ง {formatThaiDate(task.dueDate)}</span>
-                      </div>
-                      <h4 className="mt-2 text-base font-bold text-slate-900">{task.title}</h4>
-                      <p className="mt-1 text-xs text-slate-600">{task.description}</p>
-                    </div>
-
-                    <div className="space-y-3 pt-3 border-t border-slate-100">
-                      <div className="flex items-center justify-between text-xs">
-                        <span className="text-slate-600">ผู้รับผิดชอบ: {task.assigneeName}</span>
-                        <span className="font-mono font-semibold text-[#0F294A] tabular-nums">{task.progress}%</span>
-                      </div>
-                      <input
-                        type="range"
-                        min={0}
-                        max={100}
-                        step={5}
-                        value={task.progress}
-                        onChange={(e) => {
-                          const nextProgress = Number(e.target.value);
-                          void updateInternalTask(task.id, {
-                            progress: nextProgress,
-                            status:
-                              nextProgress === 100
-                                ? 'done'
-                                : task.status === 'done'
-                                  ? 'in_progress'
-                                  : task.status,
-                          });
-                        }}
-                        className="w-full accent-[#0F294A] cursor-pointer"
-                      />
-                      <div className="flex items-center justify-between gap-2">
-                        <select
-                          value={task.status}
-                          onChange={(e) =>
-                            void updateInternalTask(task.id, {
-                              status: e.target.value as TaskStatus,
-                              progress: e.target.value === 'done' ? 100 : task.progress,
-                            })
-                          }
-                          className="px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
-                        >
-                          {(['todo', 'in_progress', 'review', 'done'] as TaskStatus[]).map((s) => (
-                            <option key={s} value={s}>
-                              {TASK_STATUS_TH[s]}
-                            </option>
-                          ))}
-                        </select>
-                        <span className="text-xs text-slate-500">{TASK_STATUS_TH[task.status]}</span>
-                      </div>
-                    </div>
+                {tasks.length === 0 ? (
+                  <div className="md:col-span-2 bg-white border border-slate-200 rounded-xl p-8 text-center text-sm text-slate-500">
+                    ยังไม่มีรายการภารกิจที่รับผิดชอบ
                   </div>
-                ))}
+                ) : (
+                  tasks.map((task) => (
+                    <div
+                      key={task.id}
+                      className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col justify-between gap-4"
+                    >
+                      <div>
+                        <div className="flex items-center justify-between text-xs text-slate-500">
+                          <span className="font-mono font-semibold text-[#0F294A] tabular-nums">
+                            {task.code} · {task.department}
+                          </span>
+                          <span className="tabular-nums">กำหนดส่ง {formatThaiDate(task.dueDate)}</span>
+                        </div>
+                        <h4 className="mt-2 text-base font-bold text-slate-900">{task.title}</h4>
+                        <p className="mt-1 text-xs text-slate-600">{task.description}</p>
+                      </div>
+
+                      <div className="space-y-3 pt-3 border-t border-slate-100">
+                        <div className="flex items-center justify-between text-xs">
+                          <span className="text-slate-600">ผู้รับผิดชอบ: {task.assigneeName}</span>
+                          <span className="font-mono font-semibold text-[#0F294A] tabular-nums">{task.progress}%</span>
+                        </div>
+                        <input
+                          type="range"
+                          min={0}
+                          max={100}
+                          step={5}
+                          value={task.progress}
+                          onChange={(e) => {
+                            const nextProgress = Number(e.target.value);
+                            void handleUpdateTask(task.id, {
+                              progress: nextProgress,
+                              status:
+                                nextProgress === 100
+                                  ? 'done'
+                                  : task.status === 'done'
+                                    ? 'in_progress'
+                                    : task.status,
+                            });
+                          }}
+                          className="w-full accent-[#0F294A] cursor-pointer"
+                        />
+                        <div className="flex items-center justify-between gap-2">
+                          <select
+                            value={task.status}
+                            onChange={(e) =>
+                              void handleUpdateTask(task.id, {
+                                status: e.target.value as TaskStatus,
+                                progress: e.target.value === 'done' ? 100 : task.progress,
+                              })
+                            }
+                            className="px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+                          >
+                            {(['todo', 'in_progress', 'review', 'done'] as TaskStatus[]).map((s) => (
+                              <option key={s} value={s}>
+                                {TASK_STATUS_TH[s]}
+                              </option>
+                            ))}
+                          </select>
+                          <span className="text-xs text-slate-500">{TASK_STATUS_TH[task.status]}</span>
+                        </div>
+                      </div>
+                    </div>
+                  ))
+                )}
               </div>
             </div>
           )}
@@ -1510,16 +1940,20 @@ export function StaffWorkspace({
               <div className="bg-white border border-slate-200 rounded-2xl p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                 <div>
                   <h2 className="text-xl font-bold text-[#0F294A]">
-                    ระบบจัดการเอกสารและอนุมัติเรื่องออนไลน์ (e-Document)
+                    {isAdminUser
+                      ? 'ระบบจัดการเอกสารและอนุมัติเรื่องออนไลน์ (e-Document)'
+                      : 'เอกสารขออนุมัติออนไลน์ของฉัน'}
                   </h2>
                   <p className="text-sm text-slate-600 mt-1">
-                    ลดขั้นตอนงานกระดาษ เสนอหนังสือและพิจารณาอนุมัติตามสายบังคับบัญชาแบบดิจิทัล
+                    {isAdminUser
+                      ? 'ตรวจสอบและพิจารณาอนุมัติเอกสารจากทุกกองตามสายบังคับบัญชา'
+                      : 'เสนอหนังสือขออนุมัติและติดตามผลการพิจารณาเฉพาะรายการของคุณ'}
                   </p>
                 </div>
                 <button
                   type="button"
                   onClick={() => setShowNewDoc((v) => !v)}
-                  className="inline-flex items-center gap-2 px-4 py-2.5 bg-[#0F294A] hover:bg-[#163A66] text-white text-sm font-semibold rounded-lg cursor-pointer"
+                  className="min-h-[44px] inline-flex items-center gap-2 px-4 py-2.5 bg-[#0F294A] hover:bg-[#163A66] text-white text-sm font-semibold rounded-lg cursor-pointer"
                 >
                   <Plus className="w-4 h-4" />
                   <span>สร้างเรื่องขออนุมัติใหม่</span>
@@ -1538,7 +1972,7 @@ export function StaffWorkspace({
                       <select
                         value={docType}
                         onChange={(e) => setDocType(e.target.value as DocumentType)}
-                        className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                        className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
                       >
                         <option value="บันทึกข้อความขออนุมัติโครงการ">บันทึกข้อความขออนุมัติโครงการ</option>
                         <option value="ขออนุมัติจัดซื้อจัดจ้าง">ขออนุมัติจัดซื้อจัดจ้าง</option>
@@ -1553,7 +1987,7 @@ export function StaffWorkspace({
                         value={docBudget}
                         onChange={(e) => setDocBudget(e.target.value)}
                         placeholder="0"
-                        className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg font-mono"
+                        className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg font-mono"
                       />
                     </div>
                     <div className="sm:col-span-2">
@@ -1564,7 +1998,7 @@ export function StaffWorkspace({
                         maxLength={220}
                         value={docTitle}
                         onChange={(e) => setDocTitle(e.target.value)}
-                        className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                        className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg"
                       />
                     </div>
                     <div className="sm:col-span-2">
@@ -1583,13 +2017,13 @@ export function StaffWorkspace({
                     <button
                       type="button"
                       onClick={() => setShowNewDoc(false)}
-                      className="px-4 py-2 border border-slate-300 text-sm rounded-lg cursor-pointer"
+                      className="min-h-[44px] px-4 py-2 border border-slate-300 text-sm rounded-lg cursor-pointer"
                     >
                       ยกเลิก
                     </button>
                     <button
                       type="submit"
-                      className="px-5 py-2 bg-[#0F294A] text-white text-sm font-semibold rounded-lg cursor-pointer"
+                      className="min-h-[44px] px-5 py-2 bg-[#0F294A] text-white text-sm font-semibold rounded-lg cursor-pointer"
                     >
                       ส่งเสนอพิจารณา
                     </button>
@@ -1598,87 +2032,119 @@ export function StaffWorkspace({
               )}
 
               <div className="space-y-3">
-                {documents.map((docItem) => (
-                  <div
-                    key={docItem.id}
-                    className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4"
-                  >
-                    <div className="space-y-1.5">
-                      <div className="text-xs text-slate-500 flex flex-wrap items-center gap-2">
-                        <span className="font-mono font-semibold text-[#0F294A] tabular-nums">
-                          {docItem.docNumber}
-                        </span>
-                        <span aria-hidden="true">·</span>
-                        <span>{docItem.docType}</span>
-                        <span aria-hidden="true">·</span>
-                        <span>{docItem.department}</span>
-                      </div>
-                      <h4 className="text-base font-bold text-slate-900">{docItem.title}</h4>
-                      <p className="text-sm text-slate-600">{docItem.summary}</p>
-                      <div className="text-xs text-slate-500 flex flex-wrap items-center gap-2 pt-1">
-                        <span>ผู้เสนอ: {docItem.requesterName}</span>
-                        {docItem.budgetAmount && (
-                          <>
-                            <span aria-hidden="true">·</span>
-                            <span className="font-mono font-semibold text-[#0F294A] tabular-nums">
-                              วงเงิน {formatBaht(docItem.budgetAmount)} บาท
-                            </span>
-                          </>
+                {documents.length === 0 ? (
+                  <div className="bg-white border border-slate-200 rounded-xl p-8 text-center text-sm text-slate-500">
+                    ยังไม่มีรายการเอกสารขออนุมัติ
+                  </div>
+                ) : (
+                  documents.map((docItem) => (
+                    <div
+                      key={docItem.id}
+                      className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4"
+                    >
+                      <div className="space-y-1.5">
+                        <div className="text-xs text-slate-500 flex flex-wrap items-center gap-2">
+                          <span className="font-mono font-semibold text-[#0F294A] tabular-nums">
+                            {docItem.docNumber}
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span>{docItem.docType}</span>
+                          <span aria-hidden="true">·</span>
+                          <span>{docItem.department}</span>
+                        </div>
+                        <h4 className="text-base font-bold text-slate-900">{docItem.title}</h4>
+                        <p className="text-sm text-slate-600">{docItem.summary}</p>
+                        <div className="text-xs text-slate-500 flex flex-wrap items-center gap-2 pt-1">
+                          <span>ผู้เสนอ: {docItem.requesterName}</span>
+                          {docItem.budgetAmount && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="font-mono font-semibold text-[#0F294A] tabular-nums">
+                                วงเงิน {formatBaht(docItem.budgetAmount)} บาท
+                              </span>
+                            </>
+                          )}
+                        </div>
+                        {docItem.approverName && (
+                          <div className="text-xs text-slate-700 bg-slate-50 border border-slate-200 rounded-lg px-3 py-2 mt-2">
+                            ผลการพิจารณาโดย {docItem.approverName}: {docItem.approverComment}
+                          </div>
                         )}
                       </div>
-                      {docItem.approverName && (
-                        <div className="text-xs text-slate-700 bg-slate-50 border border-slate-200 rounded-lg px-3 py-2 mt-2">
-                          ผลการพิจารณาโดย {docItem.approverName}: {docItem.approverComment}
-                        </div>
-                      )}
-                    </div>
 
-                    <div className="flex items-center gap-2 shrink-0">
-                      {docItem.status === 'pending' || docItem.status === 'returned' ? (
-                        <button
-                          type="button"
-                          onClick={() => setDecidingDoc(docItem)}
-                          className="px-4 py-2 bg-[#0F294A] hover:bg-[#163A66] text-white text-xs font-semibold rounded-lg cursor-pointer"
-                        >
-                          พิจารณา / อนุมัติ
-                        </button>
-                      ) : (
-                        <span
-                          className={`text-xs font-semibold px-3 py-1.5 rounded-lg border ${
-                            docItem.status === 'approved'
-                              ? 'text-emerald-800 bg-emerald-50 border-emerald-200'
-                              : 'text-amber-800 bg-amber-50 border-amber-200'
-                          }`}
-                        >
-                          {docItem.status === 'approved' ? 'อนุมัติแล้ว' : 'ไม่อนุมัติ'}
-                        </span>
-                      )}
+                      <div className="flex items-center gap-2 shrink-0">
+                        {isAdminUser && (docItem.status === 'pending' || docItem.status === 'returned') ? (
+                          <button
+                            type="button"
+                            onClick={() => setDecidingDoc(docItem)}
+                            className="min-h-[44px] px-4 py-2 bg-[#0F294A] hover:bg-[#163A66] text-white text-xs font-semibold rounded-lg cursor-pointer"
+                          >
+                            พิจารณา / อนุมัติ
+                          </button>
+                        ) : (
+                          <span
+                            className={`text-xs font-semibold px-3 py-1.5 rounded-lg border ${
+                              docItem.status === 'approved'
+                                ? 'text-emerald-800 bg-emerald-50 border-emerald-200'
+                                : docItem.status === 'pending'
+                                  ? 'text-[#0F294A] bg-blue-50 border-blue-200'
+                                  : 'text-amber-800 bg-amber-50 border-amber-200'
+                            }`}
+                          >
+                            {docItem.status === 'approved'
+                              ? 'อนุมัติแล้ว'
+                              : docItem.status === 'pending'
+                                ? 'รอผู้บริหารพิจารณา'
+                                : docItem.status === 'returned'
+                                  ? 'ส่งกลับแก้ไข'
+                                  : 'ไม่อนุมัติ'}
+                          </span>
+                        )}
+                      </div>
                     </div>
-                  </div>
-                ))}
+                  ))
+                )}
               </div>
             </div>
           )}
 
-          {/* MODULE 5: HR STAFF DIRECTORY & E-LEAVE */}
+          {/* MODULE 5: HR & E-LEAVE (ISOLATED FOR STAFF, FULL DIRECTORY FOR ADMIN) */}
           {activeModule === 'hr' && (
             <div className="space-y-6">
               <div className="bg-white border border-slate-200 rounded-2xl p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                 <div>
                   <h2 className="text-xl font-bold text-[#0F294A]">
-                    ระบบฐานข้อมูลเจ้าหน้าที่และการลาออนไลน์ (HR & e-Leave)
+                    {isAdminUser ? 'ทำเนียบบุคลากรและอนุมัติการลาออนไลน์' : 'สิทธิวันลาและการยื่นใบลาออนไลน์ของฉัน'}
                   </h2>
                   <p className="text-sm text-slate-600 mt-1">
-                    เจ้าหน้าที่ที่เข้าสู่ระบบด้วยบัญชี Gmail จะเชื่อมโยงเข้าทำเนียบอัตโนมัติพร้อมคำนวณวันลาคงเหลือ
+                    {isAdminUser
+                      ? 'จัดการคำขอลาของเจ้าหน้าที่ทุกกองและตรวจสอบวันลาคงเหลือ'
+                      : 'ตรวจสอบยอดวันลาคงเหลือเฉพาะของคุณและยื่นใบลาออนไลน์ (ไม่แสดงข้อมูลของผู้อื่น)'}
                   </p>
                 </div>
                 <button
                   type="button"
                   onClick={() => setShowNewLeave((v) => !v)}
-                  className="px-4 py-2.5 bg-[#0F294A] hover:bg-[#163A66] text-white text-sm font-semibold rounded-lg cursor-pointer"
+                  className="min-h-[44px] px-4 py-2.5 bg-[#0F294A] hover:bg-[#163A66] text-white text-sm font-semibold rounded-lg cursor-pointer"
                 >
                   + ยื่นใบลาออนไลน์
                 </button>
+              </div>
+
+              {/* Personal Leave Quota Summary Card */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div className="bg-white border border-slate-200 rounded-xl p-5">
+                  <div className="text-xs font-medium text-slate-500">สิทธิลาพักผ่อนประจำปีของฉัน</div>
+                  <div className="mt-2 text-2xl font-bold text-[#0F294A] tabular-nums">
+                    คงเหลือ {liveStaff.leaveQuotaAnnual - liveStaff.leaveUsedAnnual} จาก {liveStaff.leaveQuotaAnnual} วัน
+                  </div>
+                </div>
+                <div className="bg-white border border-slate-200 rounded-xl p-5">
+                  <div className="text-xs font-medium text-slate-500">สิทธิลากิจส่วนตัวของฉัน</div>
+                  <div className="mt-2 text-2xl font-bold text-[#0F294A] tabular-nums">
+                    คงเหลือ {liveStaff.leaveQuotaPersonal - liveStaff.leaveUsedPersonal} จาก {liveStaff.leaveQuotaPersonal} วัน
+                  </div>
+                </div>
               </div>
 
               {showNewLeave && (
@@ -1686,14 +2152,14 @@ export function StaffWorkspace({
                   onSubmit={handleSubmitLeave}
                   className="bg-white border border-slate-200 rounded-2xl p-6 space-y-4"
                 >
-                  <h3 className="text-base font-bold text-[#0F294A]">แบบฟอร์มขอลาออนไลน์ ({currentStaff.fullName})</h3>
+                  <h3 className="text-base font-bold text-[#0F294A]">แบบฟอร์มขอลาออนไลน์ ({liveStaff.fullName})</h3>
                   <div className="grid grid-cols-1 sm:grid-cols-4 gap-4">
                     <div>
                       <label className="block text-xs font-medium text-slate-700 mb-1">ประเภทการลา</label>
                       <select
                         value={lvType}
                         onChange={(e) => setLvType(e.target.value as LeaveType)}
-                        className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                        className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
                       >
                         <option value="ลาพักผ่อน">ลาพักผ่อน</option>
                         <option value="ลากิจส่วนตัว">ลากิจส่วนตัว</option>
@@ -1707,7 +2173,7 @@ export function StaffWorkspace({
                         type="date"
                         value={lvStart}
                         onChange={(e) => setLvStart(e.target.value)}
-                        className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                        className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg"
                       />
                     </div>
                     <div>
@@ -1716,7 +2182,7 @@ export function StaffWorkspace({
                         type="date"
                         value={lvEnd}
                         onChange={(e) => setLvEnd(e.target.value)}
-                        className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                        className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg"
                       />
                     </div>
                     <div>
@@ -1726,7 +2192,7 @@ export function StaffWorkspace({
                         min={1}
                         value={lvDays}
                         onChange={(e) => setLvDays(e.target.value)}
-                        className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg font-mono"
+                        className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg font-mono"
                       />
                     </div>
                     <div className="sm:col-span-4">
@@ -1738,7 +2204,7 @@ export function StaffWorkspace({
                         value={lvReason}
                         onChange={(e) => setLvReason(e.target.value)}
                         placeholder="ระบุเหตุผลประกอบการพิจารณา"
-                        className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                        className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg"
                       />
                     </div>
                   </div>
@@ -1746,13 +2212,13 @@ export function StaffWorkspace({
                     <button
                       type="button"
                       onClick={() => setShowNewLeave(false)}
-                      className="px-4 py-2 border border-slate-300 text-sm rounded-lg cursor-pointer"
+                      className="min-h-[44px] px-4 py-2 border border-slate-300 text-sm rounded-lg cursor-pointer"
                     >
                       ยกเลิก
                     </button>
                     <button
                       type="submit"
-                      className="px-5 py-2 bg-[#0F294A] text-white text-sm font-semibold rounded-lg cursor-pointer"
+                      className="min-h-[44px] px-5 py-2 bg-[#0F294A] text-white text-sm font-semibold rounded-lg cursor-pointer"
                     >
                       ส่งใบลาออนไลน์
                     </button>
@@ -1761,7 +2227,9 @@ export function StaffWorkspace({
               )}
 
               <div className="bg-white border border-slate-200 rounded-2xl p-6 space-y-4">
-                <h3 className="text-base font-bold text-[#0F294A]">รายการคำขอลาออนไลน์</h3>
+                <h3 className="text-base font-bold text-[#0F294A]">
+                  {isAdminUser ? 'รายการคำขอลาออนไลน์ทั้งหมด' : 'ประวัติการยื่นใบลาของฉัน'}
+                </h3>
                 <div className="divide-y divide-slate-200">
                   {leaves.length === 0 ? (
                     <div className="py-6 text-center text-sm text-slate-500">ยังไม่มีรายการยื่นใบลาออนไลน์</div>
@@ -1780,26 +2248,30 @@ export function StaffWorkspace({
                           </div>
                         </div>
                         <div className="flex items-center gap-2 shrink-0">
-                          {lv.status === 'pending' ? (
+                          {isAdminUser && lv.status === 'pending' ? (
                             <>
                               <button
                                 type="button"
                                 onClick={() => void handleDecideLeave(lv, 'approved')}
-                                className="px-3 py-1.5 bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold rounded-lg cursor-pointer"
+                                className="min-h-[40px] px-3 py-1.5 bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold rounded-lg cursor-pointer"
                               >
                                 อนุมัติ
                               </button>
                               <button
                                 type="button"
                                 onClick={() => void handleDecideLeave(lv, 'rejected')}
-                                className="px-3 py-1.5 border border-slate-300 text-slate-700 text-xs font-semibold rounded-lg hover:bg-slate-50 cursor-pointer"
+                                className="min-h-[40px] px-3 py-1.5 border border-slate-300 text-slate-700 text-xs font-semibold rounded-lg hover:bg-slate-50 cursor-pointer"
                               >
                                 ไม่อนุมัติ
                               </button>
                             </>
                           ) : (
                             <span className="text-xs font-semibold text-slate-700">
-                              {lv.status === 'approved' ? `อนุมัติแล้ว (${lv.approverName})` : 'ไม่อนุมัติ'}
+                              {lv.status === 'approved'
+                                ? `อนุมัติแล้ว (${lv.approverName})`
+                                : lv.status === 'rejected'
+                                  ? 'ไม่อนุมัติ'
+                                  : 'รอผู้บริหารอนุมัติ'}
                             </span>
                           )}
                         </div>
@@ -1809,44 +2281,47 @@ export function StaffWorkspace({
                 </div>
               </div>
 
-              <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
-                <div className="px-6 py-4 border-b border-slate-200">
-                  <h3 className="text-base font-bold text-[#0F294A]">ทำเนียบบุคลากรที่ยืนยันตัวตนแล้ว</h3>
-                </div>
-                <div className="overflow-x-auto">
-                  <table className="w-full text-sm text-left">
-                    <thead className="bg-slate-50 border-b border-slate-200 text-xs text-slate-600">
-                      <tr>
-                        <th className="py-3 px-4">รหัส</th>
-                        <th className="py-3 px-4">ชื่อ-นามสกุล / ตำแหน่ง</th>
-                        <th className="py-3 px-4">สังกัด</th>
-                        <th className="py-3 px-4 text-right">วันลาพักผ่อนคงเหลือ</th>
-                        <th className="py-3 px-4 text-right">ลากิจคงเหลือ</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-200 tabular-nums">
-                      {staffDirectory.map((s) => (
-                        <tr key={s.id} className="hover:bg-slate-50">
-                          <td className="py-3 px-4 font-mono text-xs text-[#0F294A] font-semibold">
-                            {s.employeeCode}
-                          </td>
-                          <td className="py-3 px-4">
-                            <div className="font-semibold text-slate-900">{s.fullName}</div>
-                            <div className="text-xs text-slate-500">{s.position}</div>
-                          </td>
-                          <td className="py-3 px-4 text-slate-700">{s.department}</td>
-                          <td className="py-3 px-4 text-right font-semibold text-[#0F294A]">
-                            {s.leaveQuotaAnnual - s.leaveUsedAnnual}/{s.leaveQuotaAnnual} วัน
-                          </td>
-                          <td className="py-3 px-4 text-right text-slate-700">
-                            {s.leaveQuotaPersonal - s.leaveUsedPersonal}/{s.leaveQuotaPersonal} วัน
-                          </td>
+              {/* Staff Directory visible strictly to Admin */}
+              {isAdminUser && (
+                <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
+                  <div className="px-6 py-4 border-b border-slate-200">
+                    <h3 className="text-base font-bold text-[#0F294A]">ทำเนียบบุคลากรทั้งหมด (สิทธิ์ผู้บริหาร)</h3>
+                  </div>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-sm text-left">
+                      <thead className="bg-slate-50 border-b border-slate-200 text-xs text-slate-600">
+                        <tr>
+                          <th className="py-3 px-4">รหัส</th>
+                          <th className="py-3 px-4">ชื่อ-นามสกุล / ตำแหน่ง</th>
+                          <th className="py-3 px-4">สังกัด</th>
+                          <th className="py-3 px-4 text-right">วันลาพักผ่อนคงเหลือ</th>
+                          <th className="py-3 px-4 text-right">ลากิจคงเหลือ</th>
                         </tr>
-                      ))}
-                    </tbody>
-                  </table>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200 tabular-nums">
+                        {staffDirectory.map((s) => (
+                          <tr key={s.id} className="hover:bg-slate-50">
+                            <td className="py-3 px-4 font-mono text-xs text-[#0F294A] font-semibold">
+                              {s.employeeCode}
+                            </td>
+                            <td className="py-3 px-4">
+                              <div className="font-semibold text-slate-900">{s.fullName}</div>
+                              <div className="text-xs text-slate-500">{s.position}</div>
+                            </td>
+                            <td className="py-3 px-4 text-slate-700">{s.department}</td>
+                            <td className="py-3 px-4 text-right font-semibold text-[#0F294A]">
+                              {s.leaveQuotaAnnual - s.leaveUsedAnnual}/{s.leaveQuotaAnnual} วัน
+                            </td>
+                            <td className="py-3 px-4 text-right text-slate-700">
+                              {s.leaveQuotaPersonal - s.leaveUsedPersonal}/{s.leaveQuotaPersonal} วัน
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
                 </div>
-              </div>
+              )}
             </div>
           )}
 
@@ -1865,7 +2340,7 @@ export function StaffWorkspace({
                 <button
                   type="button"
                   onClick={() => setShowNewAsset((v) => !v)}
-                  className="px-4 py-2.5 bg-[#0F294A] hover:bg-[#163A66] text-white text-sm font-semibold rounded-lg cursor-pointer"
+                  className="min-h-[44px] px-4 py-2.5 bg-[#0F294A] hover:bg-[#163A66] text-white text-sm font-semibold rounded-lg cursor-pointer"
                 >
                   + ลงทะเบียนพัสดุใหม่
                 </button>
@@ -1886,7 +2361,7 @@ export function StaffWorkspace({
                         maxLength={160}
                         value={astName}
                         onChange={(e) => setAstName(e.target.value)}
-                        className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                        className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg"
                       />
                     </div>
                     <div>
@@ -1894,7 +2369,7 @@ export function StaffWorkspace({
                       <select
                         value={astCategory}
                         onChange={(e) => setAstCategory(e.target.value as AssetItem['category'])}
-                        className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                        className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
                       >
                         <option value="วัสดุสำนักงาน">วัสดุสำนักงาน</option>
                         <option value="ครุภัณฑ์สำนักงาน">ครุภัณฑ์สำนักงาน</option>
@@ -1910,7 +2385,7 @@ export function StaffWorkspace({
                           min={1}
                           value={astQty}
                           onChange={(e) => setAstQty(e.target.value)}
-                          className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg font-mono"
+                          className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg font-mono"
                         />
                       </div>
                       <div>
@@ -1919,7 +2394,7 @@ export function StaffWorkspace({
                           type="text"
                           value={astUnit}
                           onChange={(e) => setAstUnit(e.target.value)}
-                          className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                          className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg"
                         />
                       </div>
                     </div>
@@ -1929,7 +2404,7 @@ export function StaffWorkspace({
                         type="text"
                         value={astLocation}
                         onChange={(e) => setAstLocation(e.target.value)}
-                        className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                        className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg"
                       />
                     </div>
                   </div>
@@ -1937,13 +2412,13 @@ export function StaffWorkspace({
                     <button
                       type="button"
                       onClick={() => setShowNewAsset(false)}
-                      className="px-4 py-2 border border-slate-300 text-sm rounded-lg cursor-pointer"
+                      className="min-h-[44px] px-4 py-2 border border-slate-300 text-sm rounded-lg cursor-pointer"
                     >
                       ยกเลิก
                     </button>
                     <button
                       type="submit"
-                      className="px-5 py-2 bg-[#0F294A] text-white text-sm font-semibold rounded-lg cursor-pointer"
+                      className="min-h-[44px] px-5 py-2 bg-[#0F294A] text-white text-sm font-semibold rounded-lg cursor-pointer"
                     >
                       บันทึกเข้าคลัง
                     </button>
@@ -2068,7 +2543,7 @@ export function StaffWorkspace({
                     <select
                       value={mtgRoomId}
                       onChange={(e) => setMtgRoomId(e.target.value)}
-                      className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                      className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
                     >
                       {meetingRooms.map((rm) => (
                         <option key={rm.id} value={rm.id}>
@@ -2086,7 +2561,7 @@ export function StaffWorkspace({
                       value={mtgTitle}
                       onChange={(e) => setMtgTitle(e.target.value)}
                       placeholder="เช่น ประชุมติดตามงานประจำสัปดาห์"
-                      className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                      className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg"
                     />
                   </div>
                   <div className="grid grid-cols-3 gap-2.5">
@@ -2097,7 +2572,7 @@ export function StaffWorkspace({
                         required
                         value={mtgDate}
                         onChange={(e) => setMtgDate(e.target.value)}
-                        className="w-full px-2.5 py-2 text-xs border border-slate-300 rounded-lg"
+                        className="w-full min-h-[44px] px-2.5 py-2 text-xs border border-slate-300 rounded-lg"
                       />
                     </div>
                     <div>
@@ -2107,7 +2582,7 @@ export function StaffWorkspace({
                         required
                         value={mtgStart}
                         onChange={(e) => setMtgStart(e.target.value)}
-                        className="w-full px-2.5 py-2 text-xs border border-slate-300 rounded-lg"
+                        className="w-full min-h-[44px] px-2.5 py-2 text-xs border border-slate-300 rounded-lg"
                       />
                     </div>
                     <div>
@@ -2117,7 +2592,7 @@ export function StaffWorkspace({
                         required
                         value={mtgEnd}
                         onChange={(e) => setMtgEnd(e.target.value)}
-                        className="w-full px-2.5 py-2 text-xs border border-slate-300 rounded-lg"
+                        className="w-full min-h-[44px] px-2.5 py-2 text-xs border border-slate-300 rounded-lg"
                       />
                     </div>
                   </div>
@@ -2128,7 +2603,7 @@ export function StaffWorkspace({
                       min={2}
                       value={mtgAttendees}
                       onChange={(e) => setMtgAttendees(e.target.value)}
-                      className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg font-mono"
+                      className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg font-mono"
                     />
                   </div>
                   <div>
@@ -2143,7 +2618,7 @@ export function StaffWorkspace({
                   </div>
                   <button
                     type="submit"
-                    className="w-full py-2.5 px-4 bg-[#0F294A] hover:bg-[#163A66] text-white text-sm font-semibold rounded-lg cursor-pointer"
+                    className="w-full min-h-[44px] py-2.5 px-4 bg-[#0F294A] hover:bg-[#163A66] text-white text-sm font-semibold rounded-lg cursor-pointer"
                   >
                     ยืนยันการจองห้องประชุม
                   </button>
@@ -2152,76 +2627,154 @@ export function StaffWorkspace({
                 <div className="lg:col-span-7 bg-white border border-slate-200 rounded-2xl p-6 space-y-4">
                   <h3 className="text-base font-bold text-[#0F294A]">ตารางการใช้ห้องประชุม</h3>
                   <div className="divide-y divide-slate-200">
-                    {meetings.map((m) => (
-                      <div key={m.id} className="py-4 flex flex-col sm:flex-row sm:items-start justify-between gap-3">
-                        <div>
-                          <div className="text-xs text-slate-500 flex flex-wrap items-center gap-2 tabular-nums">
-                            <span className="font-semibold text-[#0F294A]">{m.roomName}</span>
-                            <span aria-hidden="true">·</span>
-                            <span>
-                              {formatThaiDate(m.date)} เวลา {m.startTime}–{m.endTime} น.
-                            </span>
+                    {meetings.map((m) => {
+                      const canCancel = isAdminUser || m.organizerGmail === liveStaff.id;
+                      return (
+                        <div key={m.id} className="py-4 flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+                          <div>
+                            <div className="text-xs text-slate-500 flex flex-wrap items-center gap-2 tabular-nums">
+                              <span className="font-semibold text-[#0F294A]">{m.roomName}</span>
+                              <span aria-hidden="true">·</span>
+                              <span>
+                                {formatThaiDate(m.date)} เวลา {m.startTime}–{m.endTime} น.
+                              </span>
+                            </div>
+                            <div className="text-sm font-bold text-slate-900 mt-1">{m.title}</div>
+                            <div className="text-xs text-slate-600 mt-1">
+                              ผู้จอง: {m.organizerName} ({m.department}) · {m.attendeesCount} คน
+                            </div>
+                            {m.agenda && <div className="text-xs text-slate-500 mt-1">วาระ: {m.agenda}</div>}
                           </div>
-                          <div className="text-sm font-bold text-slate-900 mt-1">{m.title}</div>
-                          <div className="text-xs text-slate-600 mt-1">
-                            ผู้จอง: {m.organizerName} ({m.department}) · {m.attendeesCount} คน
+                          <div className="shrink-0">
+                            {m.status === 'confirmed' ? (
+                              canCancel ? (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleCancelMeeting(m.id)}
+                                  className="px-3 py-1.5 border border-slate-300 text-xs text-slate-700 rounded-lg hover:bg-slate-50 cursor-pointer"
+                                >
+                                  ยกเลิกการจอง
+                                </button>
+                              ) : (
+                                <span className="text-xs text-emerald-700 font-semibold">ยืนยันแล้ว</span>
+                              )
+                            ) : (
+                              <span className="text-xs text-slate-400">ยกเลิกแล้ว</span>
+                            )}
                           </div>
-                          {m.agenda && <div className="text-xs text-slate-500 mt-1">วาระ: {m.agenda}</div>}
                         </div>
-                        <div className="shrink-0">
-                          {m.status === 'confirmed' ? (
-                            <button
-                              type="button"
-                              onClick={() => void cancelMeetingBooking(m.id)}
-                              className="px-3 py-1.5 border border-slate-300 text-xs text-slate-700 rounded-lg hover:bg-slate-50 cursor-pointer"
-                            >
-                              ยกเลิกการจอง
-                            </button>
-                          ) : (
-                            <span className="text-xs text-slate-400">ยกเลิกแล้ว</span>
-                          )}
-                        </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 </div>
               </div>
             </div>
           )}
 
-          {/* MODULE 8: REAL-TIME MOBILE PUSH ALERTS & PUBLIC NEWS PUBLISHING */}
-          {activeModule === 'alerts_news' && (
-            <div className="space-y-6">
-              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-                <div className="lg:col-span-6 bg-white border border-slate-200 rounded-2xl p-6 space-y-5">
-                  <div className="flex items-start justify-between gap-4 border-b border-slate-200 pb-4">
-                    <div>
-                      <h2 className="text-lg font-bold text-[#0F294A]">
-                        ระบบแจ้งเตือนภารกิจสำคัญแบบเรียลไทม์ (PWA Push)
-                      </h2>
-                      <p className="text-xs text-slate-600 mt-1">
-                        ส่งการแจ้งเตือนผ่าน Service Worker และ Cloud Firestore ไปยังมือถือเจ้าหน้าที่ทันที
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => void handleEnablePush()}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-[#0F294A] text-xs font-semibold rounded-lg shrink-0 cursor-pointer"
-                    >
-                      <Smartphone className="w-3.5 h-3.5" />
-                      <span>
-                        {pushStatus === 'granted' ? 'เปิดรับ Push Notification แล้ว' : 'เปิดแจ้งเตือนมือถือ/เบราว์เซอร์'}
-                      </span>
-                    </button>
+          {/* MODULE 8: DEPARTMENT & COMPLAINT ALERTS (NO NEWS PUBLISHING) */}
+          {activeModule === 'alerts' && (
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+              <div className="lg:col-span-7 bg-white border border-slate-200 rounded-2xl p-6 space-y-5">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-200 pb-4">
+                  <div>
+                    <h2 className="text-lg font-bold text-[#0F294A]">
+                      {isAdminUser
+                        ? 'ศูนย์แจ้งเตือนคำร้องเรียนและภารกิจทุกกอง'
+                        : `กล่องแจ้งเตือนประจำ ${liveStaff.department}`}
+                    </h2>
+                    <p className="text-xs text-slate-600 mt-1">
+                      แจ้งเตือนแบบเรียลไทม์เมื่อมีเรื่องร้องเรียนหรือภารกิจที่ส่งถึงกองของคุณ
+                    </p>
                   </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleEnablePush()}
+                    className="min-h-[44px] inline-flex items-center gap-1.5 px-3.5 py-2 bg-slate-100 hover:bg-slate-200 text-[#0F294A] text-xs font-semibold rounded-lg shrink-0 cursor-pointer"
+                  >
+                    <Smartphone className="w-3.5 h-3.5" />
+                    <span>
+                      {pushStatus === 'granted' ? 'เปิดรับ Push Notification แล้ว' : 'เปิดแจ้งเตือนมือถือ/เบราว์เซอร์'}
+                    </span>
+                  </button>
+                </div>
 
-                  <form onSubmit={handleBroadcastAlert} className="space-y-3 bg-slate-50 border border-slate-200 rounded-xl p-4">
-                    <div className="text-xs font-bold text-[#0F294A]">ส่งสัญญาณแจ้งเตือนภารกิจเร่งด่วน</div>
-                    <div className="grid grid-cols-2 gap-3">
+                <div className="space-y-2.5 max-h-[540px] overflow-y-auto">
+                  {notifications.length === 0 ? (
+                    <div className="py-10 text-center text-sm text-slate-500">
+                      ยังไม่มีรายการแจ้งเตือนในขณะนี้
+                    </div>
+                  ) : (
+                    notifications.map((n) => {
+                      const isRead = n.readBy.includes(liveStaff.id);
+                      const isComplaintAlert = n.category === 'ร้องเรียน';
+                      return (
+                        <div
+                          key={n.id}
+                          className={`p-4 rounded-xl border ${
+                            isRead ? 'border-slate-200 bg-white' : 'border-[#C59B27] bg-[#FBF6E6]/60'
+                          }`}
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="flex items-center gap-2 text-xs font-bold text-[#0F294A]">
+                              {n.severity === 'urgent' ? (
+                                <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
+                              ) : (
+                                <CheckCircle2 className="w-4 h-4 text-[#9E7B16] shrink-0" />
+                              )}
+                              <span>{n.title}</span>
+                            </div>
+                            <div className="flex items-center gap-2 shrink-0">
+                              {isComplaintAlert && (
+                                <button
+                                  type="button"
+                                  onClick={() => setActiveModule('complaints')}
+                                  className="text-[11px] font-bold text-[#0F294A] bg-slate-100 hover:bg-slate-200 px-2.5 py-1 rounded cursor-pointer"
+                                >
+                                  เปิดจัดการคำร้อง
+                                </button>
+                              )}
+                              {!isRead && (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleMarkNotificationRead(n)}
+                                  className="text-[11px] font-semibold text-[#0F294A] hover:underline cursor-pointer"
+                                >
+                                  รับทราบ
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                          <p className="text-xs text-slate-700 mt-1">{n.message}</p>
+                          <div className="text-[11px] text-slate-500 mt-1.5 font-mono tabular-nums">
+                            {n.category} · {n.targetDepartment} · {formatThaiDateTime(n.createdAt)}
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+
+              <div className="lg:col-span-5 bg-white border border-slate-200 rounded-2xl p-6 space-y-4">
+                <div className="border-b border-slate-200 pb-4">
+                  <div className="flex items-center gap-2 text-base font-bold text-[#0F294A]">
+                    <ShieldCheck className="w-5 h-5 text-[#9E7B16]" />
+                    <span>ส่งแจ้งเตือนภายในหน่วยงาน (PWA Push)</span>
+                  </div>
+                  <p className="text-xs text-slate-600 mt-1">
+                    {isAdminUser
+                      ? 'ผู้บริหารสามารถเลือกส่งแจ้งเตือนได้ทุกกองหรือเฉพาะกองที่กำหนด'
+                      : `ส่งประกาศหรือแจ้งเตือนภารกิจเร่งด่วนภายใน ${liveStaff.department}`}
+                  </p>
+                </div>
+
+                <form onSubmit={handleBroadcastAlert} className="space-y-3 bg-slate-50 border border-slate-200 rounded-xl p-4">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    {isAdminUser ? (
                       <select
                         value={alertDept}
                         onChange={(e) => setAlertDept(e.target.value as DepartmentName | 'ทุกกอง')}
-                        className="px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white"
+                        className="min-h-[44px] px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white"
                       >
                         <option value="ทุกกอง">แจ้งเตือนทุกกอง/ทุกฝ่าย</option>
                         {DEPARTMENTS.map((d) => (
@@ -2230,156 +2783,122 @@ export function StaffWorkspace({
                           </option>
                         ))}
                       </select>
-                      <select
-                        value={alertSeverity}
-                        onChange={(e) => setAlertSeverity(e.target.value as 'info' | 'warning' | 'urgent')}
-                        className="px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white"
-                      >
-                        <option value="urgent">ด่วนที่สุด (Urgent)</option>
-                        <option value="warning">สำคัญ (Priority)</option>
-                        <option value="info">ประกาศทั่วไป (Info)</option>
-                      </select>
-                    </div>
-                    <input
-                      type="text"
-                      required
-                      maxLength={180}
-                      value={alertTitle}
-                      onChange={(e) => setAlertTitle(e.target.value)}
-                      placeholder="หัวข้อแจ้งเตือนภารกิจ..."
-                      className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
-                    />
-                    <textarea
-                      rows={2}
-                      required
-                      maxLength={500}
-                      value={alertMessage}
-                      onChange={(e) => setAlertMessage(e.target.value)}
-                      placeholder="รายละเอียดคำสั่งการหรือภารกิจที่ต้องดำเนินการทันที..."
-                      className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
-                    />
-                    <button
-                      type="submit"
-                      className="w-full inline-flex items-center justify-center gap-2 py-2.5 bg-[#0F294A] hover:bg-[#163A66] text-white text-xs font-semibold rounded-lg cursor-pointer"
+                    ) : (
+                      <div className="min-h-[44px] px-3 py-2 text-xs font-semibold text-[#0F294A] border border-slate-300 rounded-lg bg-white flex items-center">
+                        เป้าหมาย: {liveStaff.department}
+                      </div>
+                    )}
+                    <select
+                      value={alertSeverity}
+                      onChange={(e) => setAlertSeverity(e.target.value as 'info' | 'warning' | 'urgent')}
+                      className="min-h-[44px] px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white"
                     >
-                      <Send className="w-3.5 h-3.5 text-[#D8B44B]" />
-                      <span>ส่งแจ้งเตือนเรียลไทม์ทันที</span>
-                    </button>
-                  </form>
-
-                  <div className="space-y-2.5 max-h-80 overflow-y-auto">
-                    {notifications.map((n) => {
-                      const isRead = n.readBy.includes(currentStaff.id);
-                      return (
-                        <div
-                          key={n.id}
-                          className={`p-3.5 rounded-xl border ${
-                            isRead ? 'border-slate-200 bg-white' : 'border-[#C59B27] bg-[#FBF6E6]/50'
-                          }`}
-                        >
-                          <div className="flex items-start justify-between gap-2">
-                            <div className="flex items-center gap-2 text-xs font-semibold text-[#0F294A]">
-                              {n.severity === 'urgent' ? (
-                                <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
-                              ) : (
-                                <CheckCircle2 className="w-4 h-4 text-[#9E7B16] shrink-0" />
-                              )}
-                              <span>{n.title}</span>
-                            </div>
-                            {!isRead && (
-                              <button
-                                type="button"
-                                onClick={() => void markNotificationRead(n, currentStaff.id)}
-                                className="text-[11px] font-semibold text-[#0F294A] hover:underline shrink-0 cursor-pointer"
-                              >
-                                รับทราบ
-                              </button>
-                            )}
-                          </div>
-                          <p className="text-xs text-slate-600 mt-1">{n.message}</p>
-                          <div className="text-[11px] text-slate-400 mt-1.5 font-mono tabular-nums">
-                            {n.category} · {n.targetDepartment} · {formatThaiDateTime(n.createdAt)}
-                          </div>
-                        </div>
-                      );
-                    })}
+                      <option value="urgent">ด่วนที่สุด (Urgent)</option>
+                      <option value="warning">สำคัญ (Priority)</option>
+                      <option value="info">ประกาศทั่วไป (Info)</option>
+                    </select>
                   </div>
-                </div>
-
-                <div className="lg:col-span-6 bg-white border border-slate-200 rounded-2xl p-6 space-y-5">
-                  <div className="border-b border-slate-200 pb-4">
-                    <h2 className="text-lg font-bold text-[#0F294A]">
-                      เผยแพร่ข่าวสารประชาสัมพันธ์และกิจกรรมสู่ประชาชน
-                    </h2>
-                    <p className="text-xs text-slate-600 mt-1">
-                      ข่าวที่เผยแพร่จะปรากฏบนหน้าศูนย์บริการประชาชนทันที
-                    </p>
-                  </div>
-
-                  <form onSubmit={handlePublishNews} className="space-y-3">
-                    <div>
-                      <label className="block text-xs font-medium text-slate-700 mb-1">หมวดหมู่ข่าว</label>
-                      <select
-                        value={newsCategory}
-                        onChange={(e) => setNewsCategory(e.target.value as NewsCategory)}
-                        className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
-                      >
-                        <option value="ข่าวประชาสัมพันธ์">ข่าวประชาสัมพันธ์</option>
-                        <option value="ประกาศจัดซื้อจัดจ้าง">ประกาศจัดซื้อจัดจ้าง</option>
-                        <option value="กิจกรรมชุมชน">กิจกรรมชุมชน</option>
-                        <option value="แจ้งเตือนสาธารณภัย">แจ้งเตือนสาธารณภัย</option>
-                      </select>
-                    </div>
-                    <div>
-                      <label className="block text-xs font-medium text-slate-700 mb-1">หัวข้อข่าว / ประกาศ</label>
-                      <input
-                        type="text"
-                        required
-                        maxLength={220}
-                        value={newsTitle}
-                        onChange={(e) => setNewsTitle(e.target.value)}
-                        className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-xs font-medium text-slate-700 mb-1">สรุปย่อ</label>
-                      <input
-                        type="text"
-                        required
-                        maxLength={500}
-                        value={newsSummary}
-                        onChange={(e) => setNewsSummary(e.target.value)}
-                        className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-xs font-medium text-slate-700 mb-1">เนื้อหาข่าวฉบับเต็ม</label>
-                      <textarea
-                        rows={4}
-                        required
-                        maxLength={5000}
-                        value={newsContent}
-                        onChange={(e) => setNewsContent(e.target.value)}
-                        className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
-                      />
-                    </div>
-                    <button
-                      type="submit"
-                      className="w-full inline-flex items-center justify-center gap-2 py-2.5 bg-[#0F294A] hover:bg-[#163A66] text-white text-sm font-semibold rounded-lg cursor-pointer"
-                    >
-                      <Newspaper className="w-4 h-4 text-[#D8B44B]" />
-                      <span>เผยแพร่ข่าวสู่หน้าประชาชน</span>
-                    </button>
-                  </form>
-                </div>
+                  <input
+                    type="text"
+                    required
+                    maxLength={180}
+                    value={alertTitle}
+                    onChange={(e) => setAlertTitle(e.target.value)}
+                    placeholder="หัวข้อแจ้งเตือนภารกิจ..."
+                    className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                  />
+                  <textarea
+                    rows={3}
+                    required
+                    maxLength={500}
+                    value={alertMessage}
+                    onChange={(e) => setAlertMessage(e.target.value)}
+                    placeholder="รายละเอียดคำสั่งการหรือภารกิจที่ต้องดำเนินการทันที..."
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                  />
+                  <button
+                    type="submit"
+                    className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 py-2.5 bg-[#0F294A] hover:bg-[#163A66] text-white text-xs font-semibold rounded-lg cursor-pointer"
+                  >
+                    <Send className="w-3.5 h-3.5 text-[#D8B44B]" />
+                    <span>ส่งแจ้งเตือนเรียลไทม์ทันที</span>
+                  </button>
+                </form>
               </div>
             </div>
+          )}
+
+          {/* MODULE 9: ADMIN DATA MANAGER (ADMIN ONLY) */}
+          {activeModule === 'admin' && isAdminUser && (
+            <AdminDataManager
+              currentStaff={liveStaff}
+              staffDirectory={staffDirectory}
+              taxes={taxes}
+              complaints={complaints}
+              tasks={tasks}
+              documents={documents}
+              leaves={leaves}
+              assets={assets}
+              meetingRooms={meetingRooms}
+              meetings={meetings}
+              notifications={notifications}
+              departments={DEPARTMENTS}
+              initialTab={requestedAdminTab}
+              onFeedback={notifyFeedback}
+            />
           )}
         </main>
       </div>
 
-      {/* Document Decision Modal */}
-      {decidingDoc && (
+      {/* Mobile Sticky Bottom Navigation Bar */}
+      <nav
+        aria-label="เมนูลัดเจ้าหน้าที่บนมือถือ"
+        className="lg:hidden fixed bottom-0 inset-x-0 h-16 bg-white/95 backdrop-blur-sm border-t border-slate-200 z-30 grid grid-cols-4 no-print"
+      >
+        <button
+          type="button"
+          onClick={() => setActiveModule(isAdminUser ? 'dashboard' : 'personal')}
+          className={`flex flex-col items-center justify-center gap-1 text-[11px] font-semibold cursor-pointer ${
+            activeModule === (isAdminUser ? 'dashboard' : 'personal')
+              ? 'text-[#0F294A] bg-slate-100'
+              : 'text-slate-600'
+          }`}
+        >
+          {isAdminUser ? <LayoutDashboard className="w-4 h-4" /> : <IdCard className="w-4 h-4" />}
+          <span>{isAdminUser ? 'Dashboard' : 'ข้อมูลฉัน'}</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveModule('complaints')}
+          className={`flex flex-col items-center justify-center gap-1 text-[11px] font-semibold cursor-pointer ${
+            activeModule === 'complaints' ? 'text-[#0F294A] bg-slate-100' : 'text-slate-600'
+          }`}
+        >
+          <MessageSquareWarning className="w-4 h-4" />
+          <span>ร้องเรียนกอง</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveModule('hr')}
+          className={`flex flex-col items-center justify-center gap-1 text-[11px] font-semibold cursor-pointer ${
+            activeModule === 'hr' ? 'text-[#0F294A] bg-slate-100' : 'text-slate-600'
+          }`}
+        >
+          <Users className="w-4 h-4" />
+          <span>{isAdminUser ? 'บุคลากร/ลา' : 'สิทธิการลา'}</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setMobileMenuOpen(true)}
+          className="flex flex-col items-center justify-center gap-1 text-[11px] font-semibold text-slate-600 cursor-pointer"
+        >
+          <Menu className="w-4 h-4" />
+          <span>เมนูทั้งหมด</span>
+        </button>
+      </nav>
+
+      {/* Document Decision Modal (Admin Only) */}
+      {isAdminUser && decidingDoc && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 no-print">
           <div className="w-full max-w-lg bg-white border border-slate-200 rounded-2xl shadow-xl overflow-hidden">
             <div className="bg-[#0F294A] px-6 py-4 flex items-center justify-between text-white">
@@ -2411,21 +2930,21 @@ export function StaffWorkspace({
                 <button
                   type="button"
                   onClick={() => void handleDecideDoc(decidingDoc, 'approved')}
-                  className="flex-1 py-2.5 bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold rounded-lg cursor-pointer"
+                  className="flex-1 min-h-[44px] py-2.5 bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold rounded-lg cursor-pointer"
                 >
                   อนุมัติเรื่อง
                 </button>
                 <button
                   type="button"
                   onClick={() => void handleDecideDoc(decidingDoc, 'returned')}
-                  className="flex-1 py-2.5 bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold rounded-lg cursor-pointer"
+                  className="flex-1 min-h-[44px] py-2.5 bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold rounded-lg cursor-pointer"
                 >
                   ส่งกลับแก้ไข
                 </button>
                 <button
                   type="button"
                   onClick={() => void handleDecideDoc(decidingDoc, 'rejected')}
-                  className="flex-1 py-2.5 bg-red-700 hover:bg-red-800 text-white text-xs font-semibold rounded-lg cursor-pointer"
+                  className="flex-1 min-h-[44px] py-2.5 bg-red-700 hover:bg-red-800 text-white text-xs font-semibold rounded-lg cursor-pointer"
                 >
                   ไม่อนุมัติ
                 </button>
@@ -2451,7 +2970,7 @@ export function StaffWorkspace({
                 <select
                   value={txAction}
                   onChange={(e) => setTxAction(e.target.value as AssetTransaction['action'])}
-                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                  className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
                 >
                   <option value="เบิกจ่าย">เบิกจ่ายใช้งาน</option>
                   <option value="รับคืน">รับคืนเข้าคลัง</option>
@@ -2467,7 +2986,7 @@ export function StaffWorkspace({
                   required
                   value={txQty}
                   onChange={(e) => setTxQty(e.target.value)}
-                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg font-mono"
+                  className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg font-mono"
                 />
               </div>
               <div>
@@ -2477,21 +2996,20 @@ export function StaffWorkspace({
                   maxLength={400}
                   value={txNote}
                   onChange={(e) => setTxNote(e.target.value)}
-                  placeholder="เช่น เบิกใช้ซ่อมไฟส่องสว่างหมู่ 4"
-                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                  className="w-full min-h-[44px] px-3 py-2 text-sm border border-slate-300 rounded-lg"
                 />
               </div>
-              <div className="flex gap-2 pt-2">
+              <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
                   onClick={() => setTxAsset(null)}
-                  className="flex-1 py-2 border border-slate-300 text-sm rounded-lg cursor-pointer"
+                  className="min-h-[44px] px-4 py-2 border border-slate-300 text-sm rounded-lg cursor-pointer"
                 >
                   ยกเลิก
                 </button>
                 <button
                   type="submit"
-                  className="flex-1 py-2 bg-[#0F294A] text-white text-sm font-semibold rounded-lg cursor-pointer"
+                  className="min-h-[44px] px-5 py-2 bg-[#0F294A] text-white text-sm font-semibold rounded-lg cursor-pointer"
                 >
                   ยืนยันรายการ
                 </button>

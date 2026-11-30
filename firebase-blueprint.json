@@ -10,6 +10,19 @@
       },
       "required": ["email", "grantedAt"]
     },
+    "AdminUsernameEntry": {
+      "title": "AdminUsernameEntry",
+      "description": "Maps an Admin login username to its Firebase Auth email without storing passwords.",
+      "type": "object",
+      "properties": {
+        "username": { "type": "string", "maxLength": 40, "pattern": "^[a-z0-9_\\-]+$" },
+        "authEmail": { "type": "string", "maxLength": 160 },
+        "ownerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["username", "authEmail", "ownerUid", "displayName", "updatedAt"]
+    },
     "StaffPrivateProfile": {
       "title": "StaffPrivateProfile",
       "description": "Private PII profile for a municipal staff member (strictly owner or admin).",
@@ -18,6 +31,7 @@
         "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "gmail": { "type": "string", "maxLength": 160 },
         "phone": { "type": "string", "maxLength": 32 },
+        "nationalIdMasked": { "type": "string", "maxLength": 32 },
         "role": { "type": "string", "enum": ["executive", "department_head", "officer"] },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -333,12 +347,65 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["title", "message", "severity", "category", "targetDepartment", "senderUid", "readBy", "createdAt"]
+    },
+    "CitizenPortalConfig": {
+      "title": "CitizenPortalConfig",
+      "description": "Admin-editable public configuration and contact details displayed on the Citizen Portal.",
+      "type": "object",
+      "properties": {
+        "organizationName": { "type": "string", "maxLength": 140 },
+        "locationSubtitle": { "type": "string", "maxLength": 160 },
+        "heroTitle": { "type": "string", "maxLength": 200 },
+        "heroSubtitle": { "type": "string", "maxLength": 500 },
+        "heroBadgeText": { "type": "string", "maxLength": 120 },
+        "heroSubCaption": { "type": "string", "maxLength": 160 },
+        "announcementEnabled": { "type": "boolean" },
+        "announcementText": { "type": "string", "maxLength": 400 },
+        "officeAddress": { "type": "string", "maxLength": 250 },
+        "centralPhone": { "type": "string", "maxLength": 32 },
+        "emergencyPhone": { "type": "string", "maxLength": 32 },
+        "officialEmail": { "type": "string", "maxLength": 120 },
+        "lineId": { "type": "string", "maxLength": 80 },
+        "officeHours": { "type": "string", "maxLength": 160 },
+        "promptPayAccountName": { "type": "string", "maxLength": 140 },
+        "promptPayNumber": { "type": "string", "maxLength": 40 },
+        "taxGuideNote": { "type": "string", "maxLength": 400 },
+        "divisions": { "type": "array" },
+        "updatedByName": { "type": "string", "maxLength": 120 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "organizationName",
+        "locationSubtitle",
+        "heroTitle",
+        "heroSubtitle",
+        "heroBadgeText",
+        "heroSubCaption",
+        "announcementEnabled",
+        "announcementText",
+        "officeAddress",
+        "centralPhone",
+        "emergencyPhone",
+        "officialEmail",
+        "lineId",
+        "officeHours",
+        "promptPayAccountName",
+        "promptPayNumber",
+        "taxGuideNote",
+        "divisions",
+        "updatedByName",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
     "/admins/{uid}": {
       "schema": { "$ref": "#/entities/AdminMarker" },
       "description": "Administrator privilege markers."
+    },
+    "/admin_usernames/{username}": {
+      "schema": { "$ref": "#/entities/AdminUsernameEntry" },
+      "description": "Non-secret username to Firebase Auth email lookup for Admin login."
     },
     "/staff/{uid}": {
       "schema": { "$ref": "#/entities/StaffPrivateProfile" },
@@ -395,6 +462,10 @@
     "/notifications/{notificationId}": {
       "schema": { "$ref": "#/entities/MissionNotification" },
       "description": "Real-time mission notifications for staff."
+    },
+    "/portal_config/{configId}": {
+      "schema": { "$ref": "#/entities/CitizenPortalConfig" },
+      "description": "Publicly readable citizen portal information and division contacts, editable strictly by Admin."
     }
   }
 }

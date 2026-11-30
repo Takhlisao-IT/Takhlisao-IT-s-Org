@@ -15,6 +15,7 @@ export interface StaffMember {
   position: string;
   department: DepartmentName;
   gmail: string;
+  nationalIdMasked?: string;
   role: StaffRole;
   phone: string;
   leaveQuotaAnnual: number;
@@ -23,6 +24,14 @@ export interface StaffMember {
   leaveUsedPersonal: number;
   status: 'active' | 'on_leave';
   joinedDate: string;
+}
+
+export interface AdminCredentialEntry {
+  username: string;
+  authEmail: string;
+  ownerUid: string;
+  displayName: string;
+  updatedAt: string;
 }
 
 export type ComplaintCategory =
@@ -226,6 +235,37 @@ export interface MissionNotification {
   targetDepartment?: DepartmentName | 'ทุกกอง';
   createdAt: string;
   readBy: string[];
+}
+
+export interface DivisionContactItem {
+  department: string;
+  scope: string;
+  phone: string;
+  extension: string;
+  hours: string;
+}
+
+export interface CitizenPortalConfig {
+  organizationName: string;
+  locationSubtitle: string;
+  heroTitle: string;
+  heroSubtitle: string;
+  heroBadgeText: string;
+  heroSubCaption: string;
+  announcementEnabled: boolean;
+  announcementText: string;
+  officeAddress: string;
+  centralPhone: string;
+  emergencyPhone: string;
+  officialEmail: string;
+  lineId: string;
+  officeHours: string;
+  promptPayAccountName: string;
+  promptPayNumber: string;
+  taxGuideNote: string;
+  divisions: DivisionContactItem[];
+  updatedByName?: string;
+  updatedAt?: string;
 }
 
 export interface TakhliDatabase {

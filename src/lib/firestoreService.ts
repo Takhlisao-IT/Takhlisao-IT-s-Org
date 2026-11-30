@@ -1,6 +1,16 @@
-import type { User } from 'firebase/auth';
+import {
+  EmailAuthProvider,
+  createUserWithEmailAndPassword,
+  linkWithCredential,
+  signInWithEmailAndPassword,
+  signInWithPopup,
+  signOut,
+  updatePassword,
+  type User,
+} from 'firebase/auth';
 import {
   collection,
+  deleteDoc,
   doc,
   getDoc,
   getDocs,
@@ -12,19 +22,23 @@ import {
   setDoc,
   Timestamp,
   updateDoc,
+  where,
   writeBatch,
 } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from './firebase';
+import { auth, db, getSecondaryAuth, googleProvider, handleFirestoreError, OperationType } from './firebase';
 import type {
+  AdminCredentialEntry,
   ApprovalDocument,
   AssetItem,
   AssetTransaction,
+  CitizenPortalConfig,
   Complaint,
   ComplaintCategory,
   ComplaintStatus,
   ComplaintTimelineEntry,
   ComplaintUrgency,
   DepartmentName,
+  DivisionContactItem,
   InternalTask,
   LeaveRequest,
   LeaveType,
@@ -284,36 +298,69 @@ export async function ensurePublicSeeded(): Promise<void> {
 }
 
 // ==========================================
-// 2. Staff Auth Profile Sync & Workspace Seed
+// 2. Staff Auth Profile Sync, Admin Auth & Workspace Seed
 // ==========================================
-export async function syncSignedInStaffProfile(user: User): Promise<StaffMember> {
+export function maskNationalId(digits: string): string {
+  const clean = digits.replace(/\D/g, '');
+  if (clean.length === 13) {
+    return `${clean[0]}-${clean.slice(1, 5)}-xxxxx-${clean.slice(10, 12)}-${clean[12]}`;
+  }
+  return clean ? `${clean.slice(0, 4)}-xxxxx-${clean.slice(-2)}` : '-';
+}
+
+const inFlightProfileSyncs = new Map<string, Promise<StaffMember>>();
+
+export function syncSignedInStaffProfile(user: User): Promise<StaffMember> {
+  const existing = inFlightProfileSyncs.get(user.uid);
+  if (existing) return existing;
+  const run = runSyncSignedInStaffProfile(user).finally(() => {
+    inFlightProfileSyncs.delete(user.uid);
+  });
+  inFlightProfileSyncs.set(user.uid, run);
+  return run;
+}
+
+async function runSyncSignedInStaffProfile(user: User): Promise<StaffMember> {
   const uid = user.uid;
   const gmail = (user.email ?? '').toLowerCase();
-  const isExecutiveAdmin = gmail === 'takhlisao@gmail.com';
-  const role: StaffRole = isExecutiveAdmin ? 'executive' : 'officer';
-  const displayName = clip(
-    user.displayName || (isExecutiveAdmin ? 'นายสมศักดิ์ รัตนากร' : gmail.split('@')[0] || 'เจ้าหน้าที่ อบต.ตาคลี'),
-    120
-  );
-  const position = isExecutiveAdmin ? 'นายกองค์การบริหารส่วนตำบลตาคลี' : 'เจ้าหน้าที่ปฏิบัติการ อบต.ตาคลี';
-  const department: DepartmentName = 'สำนักปลัด';
+  const isBootstrapped = gmail === 'takhlisao@gmail.com' && user.emailVerified;
+  const adminDocRef = doc(db, 'admins', uid);
 
   try {
-    if (isExecutiveAdmin) {
-      const adminSnap = await getDoc(doc(db, 'admins', uid));
+    let isExecutiveAdmin = isBootstrapped;
+    const adminSnap = await getDoc(adminDocRef);
+    if (isBootstrapped) {
       if (!adminSnap.exists()) {
-        await setDoc(doc(db, 'admins', uid), {
+        await setDoc(adminDocRef, {
           email: gmail,
           grantedAt: serverTimestamp(),
         });
       }
+    } else if (adminSnap.exists()) {
+      isExecutiveAdmin = true;
     }
 
     const staffPrivateRef = doc(db, 'staff', uid);
     const staffPublicRef = doc(db, 'staff_public', uid);
     const [privSnap, pubSnap] = await Promise.all([getDoc(staffPrivateRef), getDoc(staffPublicRef)]);
 
-    if (!privSnap.exists()) {
+    // Only pre-provisioned staff (created by Admin) or Executive Admin can access the Staff Workspace
+    if (!isExecutiveAdmin && (!privSnap.exists() || !pubSnap.exists())) {
+      await signOut(auth);
+      throw new Error(
+        'ไม่พบข้อมูลบัญชีพนักงานของท่านในระบบ กรุณาติดต่อผู้ดูแลระบบ (Admin) เพื่อเพิ่มบัญชีและรหัสประชาชนเข้าใช้งาน'
+      );
+    }
+
+    const role: StaffRole = isExecutiveAdmin ? 'executive' : 'officer';
+    const displayName = clip(
+      user.displayName || (isExecutiveAdmin ? 'ผู้บริหาร อบต.ตาคลี' : gmail.split('@')[0] || 'เจ้าหน้าที่ อบต.ตาคลี'),
+      120
+    );
+    const position = isExecutiveAdmin ? 'ผู้บริหาร / ผู้ดูแลระบบ อบต.ตาคลี' : 'เจ้าหน้าที่ปฏิบัติการ อบต.ตาคลี';
+    const department: DepartmentName = 'สำนักปลัด';
+
+    if (isExecutiveAdmin && !privSnap.exists()) {
       await setDoc(staffPrivateRef, {
         uid,
         gmail,
@@ -324,10 +371,10 @@ export async function syncSignedInStaffProfile(user: User): Promise<StaffMember>
       });
     }
 
-    if (!pubSnap.exists()) {
+    if (isExecutiveAdmin && !pubSnap.exists()) {
       await setDoc(staffPublicRef, {
         uid,
-        employeeCode: isExecutiveAdmin ? 'TK-001' : `TK-${uid.slice(0, 4).toUpperCase()}`,
+        employeeCode: 'TK-001',
         fullName: displayName,
         position,
         department,
@@ -342,12 +389,13 @@ export async function syncSignedInStaffProfile(user: User): Promise<StaffMember>
       });
     }
 
-    const freshPub = await getDoc(staffPublicRef);
+    const [freshPub, freshPriv] = await Promise.all([getDoc(staffPublicRef), getDoc(staffPrivateRef)]);
     const pubData = freshPub.data() ?? {};
-    const freshPriv = await getDoc(staffPrivateRef);
     const privData = freshPriv.data() ?? {};
 
-    await seedStaffCollectionsIfEmpty(uid, displayName);
+    if (isExecutiveAdmin) {
+      await seedStaffCollectionsIfEmpty(uid, String(pubData.fullName ?? displayName));
+    }
 
     return {
       id: uid,
@@ -356,8 +404,9 @@ export async function syncSignedInStaffProfile(user: User): Promise<StaffMember>
       position: String(pubData.position ?? position),
       department: (pubData.department as DepartmentName) ?? department,
       gmail: String(privData.gmail ?? gmail),
+      nationalIdMasked: privData.nationalIdMasked ? String(privData.nationalIdMasked) : undefined,
       role: (pubData.role as StaffRole) ?? role,
-      phone: String(privData.phone ?? '081-912-4401'),
+      phone: String(privData.phone ?? ''),
       leaveQuotaAnnual: Number(pubData.leaveQuotaAnnual ?? 15),
       leaveUsedAnnual: Number(pubData.leaveUsedAnnual ?? 0),
       leaveQuotaPersonal: Number(pubData.leaveQuotaPersonal ?? 10),
@@ -366,14 +415,103 @@ export async function syncSignedInStaffProfile(user: User): Promise<StaffMember>
       joinedDate: String(pubData.joinedDate ?? new Date().toISOString().slice(0, 10)),
     };
   } catch (err) {
+    if (err instanceof Error && err.message.includes('ไม่พบข้อมูลบัญชีพนักงาน')) {
+      throw err;
+    }
     return handleFirestoreError(err, OperationType.WRITE, `staff/${uid}`);
   }
 }
 
+export async function signInStaffWithNationalId(gmail: string, nationalId: string): Promise<StaffMember> {
+  const cleanEmail = gmail.trim().toLowerCase();
+  const cleanPass = nationalId.replace(/\D/g, '');
+  if (!cleanEmail || !cleanEmail.includes('@')) {
+    throw new Error('กรุณากรอกอีเมล Gmail ของพนักงานให้ถูกต้อง');
+  }
+  if (cleanPass.length !== 13) {
+    throw new Error('กรุณากรอกรหัสผ่านเป็นเลขประจำตัวประชาชน 13 หลักให้ครบถ้วน');
+  }
+  const cred = await signInWithEmailAndPassword(auth, cleanEmail, cleanPass);
+  return await syncSignedInStaffProfile(cred.user);
+}
+
+export async function loginAdminWithUsername(username: string, password: string): Promise<StaffMember> {
+  const normalized = username.trim().toLowerCase();
+  if (!/^[a-z0-9_-]{3,40}$/.test(normalized)) {
+    throw new Error('Username ต้องประกอบด้วยตัวอักษรภาษาอังกฤษ ตัวเลข _ หรือ - (3–40 ตัวอักษร)');
+  }
+  if (!password || password.length < 6) {
+    throw new Error('กรุณากรอกรหัสผ่านให้ถูกต้อง');
+  }
+
+  const lookupSnap = await getDoc(doc(db, 'admin_usernames', normalized));
+  if (!lookupSnap.exists()) {
+    throw new Error('ไม่พบชื่อผู้ใช้ Admin นี้ในระบบ หรือยังไม่ได้ตั้งค่า Username และ Password');
+  }
+  const authEmail = String(lookupSnap.data().authEmail ?? '').trim().toLowerCase();
+  if (!authEmail) {
+    throw new Error('ข้อมูลบัญชี Admin ไม่สมบูรณ์ กรุณาตั้งค่าใหม่อีกครั้ง');
+  }
+
+  const cred = await signInWithEmailAndPassword(auth, authEmail, password);
+  const profile = await syncSignedInStaffProfile(cred.user);
+  if (profile.role !== 'executive' && profile.gmail.toLowerCase() !== 'takhlisao@gmail.com') {
+    await signOut(auth);
+    throw new Error('บัญชีนี้ไม่มีสิทธิ์ผู้ดูแลระบบ (Admin)');
+  }
+  return profile;
+}
+
+export async function setupInitialAdminCredentials(input: {
+  username: string;
+  password: string;
+}): Promise<StaffMember> {
+  const normalized = input.username.trim().toLowerCase();
+  if (!/^[a-z0-9_-]{3,40}$/.test(normalized)) {
+    throw new Error('Username ต้องใช้ภาษาอังกฤษพิมพ์เล็ก ตัวเลข _ หรือ - ความยาว 3–40 ตัวอักษร');
+  }
+  if (input.password.length < 8) {
+    throw new Error('รหัสผ่าน Admin ต้องมีอย่างน้อย 8 ตัวอักษรเพื่อความปลอดภัย');
+  }
+
+  const cred = await signInWithPopup(auth, googleProvider);
+  const email = (cred.user.email ?? '').toLowerCase();
+  const isBootstrapped = email === 'takhlisao@gmail.com' && cred.user.emailVerified;
+
+  if (!isBootstrapped) {
+    const adminSnap = await getDoc(doc(db, 'admins', cred.user.uid));
+    if (!adminSnap.exists()) {
+      await signOut(auth);
+      throw new Error('กรุณายืนยันด้วยบัญชีผู้บริหารสูงสุด (takhlisao@gmail.com) เพื่อตั้งค่า Admin ครั้งแรก');
+    }
+  }
+
+  const hasPasswordProvider = cred.user.providerData.some((p) => p.providerId === 'password');
+  if (hasPasswordProvider) {
+    await updatePassword(cred.user, input.password);
+  } else {
+    await linkWithCredential(cred.user, EmailAuthProvider.credential(email, input.password));
+  }
+
+  await setDoc(doc(db, 'admins', cred.user.uid), {
+    email: clip(email, 160),
+    grantedAt: serverTimestamp(),
+  });
+
+  await setDoc(doc(db, 'admin_usernames', normalized), {
+    username: normalized,
+    authEmail: clip(email, 160),
+    ownerUid: cred.user.uid,
+    displayName: clip(cred.user.displayName || 'ผู้ดูแลระบบ อบต.ตาคลี', 120),
+    updatedAt: serverTimestamp(),
+  });
+
+  return await syncSignedInStaffProfile(cred.user);
+}
+
 async function seedStaffCollectionsIfEmpty(actorUid: string, actorName: string): Promise<void> {
   try {
-    const [newsSnap, roomsSnap, tasksSnap, docsSnap, assetsSnap] = await Promise.all([
-      getDocs(query(collection(db, 'news'), limit(1))),
+    const [roomsSnap, tasksSnap, docsSnap, assetsSnap] = await Promise.all([
       getDocs(query(collection(db, 'meeting_rooms'), limit(1))),
       getDocs(query(collection(db, 'tasks'), limit(1))),
       getDocs(query(collection(db, 'documents'), limit(1))),
@@ -382,25 +520,6 @@ async function seedStaffCollectionsIfEmpty(actorUid: string, actorName: string):
 
     const batch = writeBatch(db);
     let hasWrites = false;
-
-    if (newsSnap.empty) {
-      hasWrites = true;
-      for (const n of DEFAULT_NEWS_ARTICLES) {
-        batch.set(doc(db, 'news', n.id), {
-          title: clip(n.title, 220),
-          summary: clip(n.summary, 500),
-          content: clip(n.content, 5000),
-          category: n.category,
-          department: n.department,
-          publishedAt: n.publishedAt,
-          author: n.author,
-          authorUid: actorUid,
-          ...(n.imageUrl ? { imageUrl: n.imageUrl } : {}),
-          ...(n.pinned !== undefined ? { pinned: n.pinned } : {}),
-          createdAt: serverTimestamp(),
-        });
-      }
-    }
 
     if (roomsSnap.empty) {
       hasWrites = true;
@@ -797,6 +916,9 @@ export async function createTaxAssessment(input: {
 }): Promise<TaxRecord> {
   const id = makeDocId('tax');
   const digits = input.citizenId.replace(/\D/g, '');
+  if (digits.length < 6) {
+    throw new Error('กรุณาระบุเลขประจำตัวประชาชนหรือเลขผู้เสียภาษีอย่างน้อย 6 หลัก');
+  }
   const masked =
     digits.length === 13
       ? `${digits[0]}-${digits.slice(1, 5)}-xxxxx-${digits.slice(10, 12)}-${digits[12]}`
@@ -867,37 +989,117 @@ export async function payTaxOnline(tax: TaxRecord, paidCount: number): Promise<T
 // ==========================================
 // 4. Staff Listeners & Mutations
 // ==========================================
-export function subscribeStaffComplaints(onData: (items: Complaint[]) => void): () => void {
-  const q = query(collection(db, 'complaints'), orderBy('createdAt', 'desc'), limit(80));
+export function subscribeStaffOwnProfile(
+  uid: string,
+  gmailFallback: string,
+  onData: (profile: StaffMember) => void
+): () => void {
+  let latestPub: Record<string, unknown> | null = null;
+  let latestPriv: Record<string, unknown> | null = null;
+
+  function emit() {
+    if (!latestPub) return;
+    onData({
+      id: uid,
+      employeeCode: String(latestPub.employeeCode ?? 'TK-001'),
+      fullName: String(latestPub.fullName ?? ''),
+      position: String(latestPub.position ?? ''),
+      department: (latestPub.department as DepartmentName) ?? 'สำนักปลัด',
+      gmail: String(latestPriv?.gmail ?? gmailFallback),
+      nationalIdMasked: latestPriv?.nationalIdMasked ? String(latestPriv.nationalIdMasked) : undefined,
+      role: (latestPub.role as StaffRole) ?? 'officer',
+      phone: String(latestPriv?.phone ?? ''),
+      leaveQuotaAnnual: Number(latestPub.leaveQuotaAnnual ?? 15),
+      leaveUsedAnnual: Number(latestPub.leaveUsedAnnual ?? 0),
+      leaveQuotaPersonal: Number(latestPub.leaveQuotaPersonal ?? 10),
+      leaveUsedPersonal: Number(latestPub.leaveUsedPersonal ?? 0),
+      status: (latestPub.status as StaffMember['status']) ?? 'active',
+      joinedDate: String(latestPub.joinedDate ?? ''),
+    });
+  }
+
+  const unsubPub = onSnapshot(
+    doc(db, 'staff_public', uid),
+    (snap) => {
+      if (snap.exists()) {
+        latestPub = snap.data() as Record<string, unknown>;
+        emit();
+      }
+    },
+    (error) => handleFirestoreError(error, OperationType.GET, `staff_public/${uid}`)
+  );
+
+  const unsubPriv = onSnapshot(
+    doc(db, 'staff', uid),
+    (snap) => {
+      if (snap.exists()) {
+        latestPriv = snap.data() as Record<string, unknown>;
+        emit();
+      }
+    },
+    (error) => handleFirestoreError(error, OperationType.GET, `staff/${uid}`)
+  );
+
+  return () => {
+    unsubPub();
+    unsubPriv();
+  };
+}
+
+export async function updateStaffOwnPhone(uid: string, phone: string): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'staff', uid), {
+      phone: clip(phone, 32),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `staff/${uid}`);
+  }
+}
+
+export function subscribeStaffComplaints(
+  isAdmin: boolean,
+  department: DepartmentName,
+  onData: (items: Complaint[]) => void
+): () => void {
+  const q = isAdmin
+    ? query(collection(db, 'complaints'), orderBy('createdAt', 'desc'), limit(80))
+    : query(collection(db, 'complaints'), where('assignedDepartment', '==', department), limit(80));
+
   return onSnapshot(
     q,
     async (snap) => {
-      const trackingSnap = await getDocs(collection(db, 'complaint_tracking'));
+      const trackingQuery = isAdmin
+        ? collection(db, 'complaint_tracking')
+        : query(collection(db, 'complaint_tracking'), where('assignedDepartment', '==', department));
+      const trackingSnap = await getDocs(trackingQuery);
       const trackingById = new Map(trackingSnap.docs.map((d) => [d.id, d.data()]));
 
-      const items: Complaint[] = snap.docs.map((d) => {
-        const data = d.data();
-        const tr = trackingById.get(d.id);
-        return {
-          id: d.id,
-          trackingCode: String(data.trackingCode ?? ''),
-          category: (data.category as ComplaintCategory) ?? 'ปัญหาความเดือดร้อนอื่นๆ',
-          title: String(data.title ?? ''),
-          description: String(data.description ?? ''),
-          village: String(data.village ?? ''),
-          locationDetail: String(data.locationDetail ?? ''),
-          reporterName: String(data.reporterName ?? ''),
-          reporterPhone: String(data.reporterPhone ?? ''),
-          urgency: (data.urgency as ComplaintUrgency) ?? 'normal',
-          status: (data.status as ComplaintStatus) ?? 'received',
-          assignedDepartment: (data.assignedDepartment as DepartmentName) ?? 'สำนักปลัด',
-          assignedOfficer: data.assignedOfficer ? String(data.assignedOfficer) : undefined,
-          resolutionNote: data.resolutionNote ? String(data.resolutionNote) : undefined,
-          createdAt: toIso(data.createdAt),
-          updatedAt: toIso(data.updatedAt),
-          timeline: Array.isArray(tr?.timeline) ? (tr.timeline as ComplaintTimelineEntry[]) : [],
-        };
-      });
+      const items: Complaint[] = snap.docs
+        .map((d) => {
+          const data = d.data();
+          const tr = trackingById.get(d.id);
+          return {
+            id: d.id,
+            trackingCode: String(data.trackingCode ?? ''),
+            category: (data.category as ComplaintCategory) ?? 'ปัญหาความเดือดร้อนอื่นๆ',
+            title: String(data.title ?? ''),
+            description: String(data.description ?? ''),
+            village: String(data.village ?? ''),
+            locationDetail: String(data.locationDetail ?? ''),
+            reporterName: String(data.reporterName ?? ''),
+            reporterPhone: String(data.reporterPhone ?? ''),
+            urgency: (data.urgency as ComplaintUrgency) ?? 'normal',
+            status: (data.status as ComplaintStatus) ?? 'received',
+            assignedDepartment: (data.assignedDepartment as DepartmentName) ?? 'สำนักปลัด',
+            assignedOfficer: data.assignedOfficer ? String(data.assignedOfficer) : undefined,
+            resolutionNote: data.resolutionNote ? String(data.resolutionNote) : undefined,
+            createdAt: toIso(data.createdAt),
+            updatedAt: toIso(data.updatedAt),
+            timeline: Array.isArray(tr?.timeline) ? (tr.timeline as ComplaintTimelineEntry[]) : [],
+          };
+        })
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
       onData(items);
     },
     (error) => handleFirestoreError(error, OperationType.LIST, 'complaints')
@@ -912,7 +1114,8 @@ export async function updateStaffComplaint(
     assignedOfficer: string;
     resolutionNote: string;
   },
-  actorName: string
+  actorName: string,
+  actorUid?: string
 ): Promise<void> {
   const statusLabels: Record<ComplaintStatus, string> = {
     received: 'รับเรื่องเข้าระบบศูนย์เบ็ดเสร็จ',
@@ -948,6 +1151,21 @@ export async function updateStaffComplaint(
       timeline: nextTimeline,
       updatedAt: serverTimestamp(),
     });
+
+    // Notify newly assigned department or status update when reassigned
+    if (patch.assignedDepartment !== complaint.assignedDepartment) {
+      batch.set(doc(db, 'notifications', makeDocId('ntf')), {
+        title: clip(`โอน/มอบหมายเรื่องร้องเรียน ${complaint.trackingCode} มายัง${patch.assignedDepartment}`, 180),
+        message: clip(`${complaint.title} (${complaint.village}) — มอบหมายโดย ${actorName}`, 500),
+        severity: complaint.urgency === 'emergency' ? 'urgent' : 'warning',
+        category: 'ร้องเรียน',
+        targetDepartment: patch.assignedDepartment,
+        senderUid: actorUid || 'system-dispatch',
+        readBy: [],
+        createdAt: serverTimestamp(),
+      });
+    }
+
     await batch.commit();
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, `complaints/${complaint.id}`);
@@ -967,6 +1185,28 @@ export function subscribeCollection<T>(
     q,
     (snap) => {
       onData(snap.docs.map((d) => mapper(d.id, d.data() as Record<string, unknown>)));
+    },
+    (error) => handleFirestoreError(error, OperationType.LIST, colName)
+  );
+}
+
+export function subscribeScopedCollection<T extends { createdAt?: string }>(
+  colName: string,
+  filter: { field: string; op: '==' | 'in'; value: string | string[] } | null,
+  mapper: (id: string, data: Record<string, unknown>) => T,
+  onData: (items: T[]) => void
+): () => void {
+  const q = filter
+    ? query(collection(db, colName), where(filter.field, filter.op, filter.value), limit(100))
+    : query(collection(db, colName), orderBy('createdAt', 'desc'), limit(100));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs.map((d) => mapper(d.id, d.data() as Record<string, unknown>));
+      if (filter) {
+        list.sort((a, b) => (b.createdAt ?? '').localeCompare(a.createdAt ?? ''));
+      }
+      onData(list);
     },
     (error) => handleFirestoreError(error, OperationType.LIST, colName)
   );
@@ -1390,5 +1630,558 @@ export async function publishPublicNews(input: {
     });
   } catch (err) {
     handleFirestoreError(err, OperationType.CREATE, `news/${id}`);
+  }
+}
+
+// ==========================================
+// 5. Admin Data Management Operations
+// ==========================================
+export interface StaffPrivateRecord {
+  uid: string;
+  gmail: string;
+  phone: string;
+  nationalIdMasked?: string;
+  role: StaffRole;
+}
+
+export function subscribeAdminStaffPrivate(
+  onData: (items: Record<string, StaffPrivateRecord>) => void
+): () => void {
+  const q = query(collection(db, 'staff'), limit(200));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const map: Record<string, StaffPrivateRecord> = {};
+      for (const d of snap.docs) {
+        const data = d.data();
+        map[d.id] = {
+          uid: d.id,
+          gmail: String(data.gmail ?? ''),
+          phone: String(data.phone ?? ''),
+          nationalIdMasked: data.nationalIdMasked ? String(data.nationalIdMasked) : undefined,
+          role: (data.role as StaffRole) ?? 'officer',
+        };
+      }
+      onData(map);
+    },
+    (error) => handleFirestoreError(error, OperationType.LIST, 'staff')
+  );
+}
+
+export interface NewStaffProvisionInput {
+  employeeCode: string;
+  fullName: string;
+  position: string;
+  department: DepartmentName;
+  gmail: string;
+  nationalId: string;
+  phone: string;
+  role: StaffRole;
+  leaveQuotaAnnual: number;
+  leaveQuotaPersonal: number;
+}
+
+export async function adminCreateStaffAccount(input: NewStaffProvisionInput): Promise<void> {
+  const cleanGmail = input.gmail.trim().toLowerCase();
+  const cleanDigits = input.nationalId.replace(/\D/g, '');
+  if (!cleanGmail || !cleanGmail.includes('@')) {
+    throw new Error('กรุณาระบุอีเมล Gmail ที่ถูกต้อง');
+  }
+  if (cleanDigits.length !== 13) {
+    throw new Error('เลขประจำตัวประชาชนต้องมี 13 หลัก (ใช้เป็นรหัสผ่านเข้าสู่ระบบ)');
+  }
+
+  const secAuth = getSecondaryAuth();
+  let newUid = '';
+  try {
+    const cred = await createUserWithEmailAndPassword(secAuth, cleanGmail, cleanDigits);
+    newUid = cred.user.uid;
+  } finally {
+    await signOut(secAuth).catch(() => {});
+  }
+
+  const maskedId = maskNationalId(cleanDigits);
+  const batch = writeBatch(db);
+  batch.set(doc(db, 'staff', newUid), {
+    uid: newUid,
+    gmail: clip(cleanGmail, 160),
+    phone: clip(input.phone, 32),
+    nationalIdMasked: clip(maskedId, 32),
+    role: input.role,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+  batch.set(doc(db, 'staff_public', newUid), {
+    uid: newUid,
+    employeeCode: clip(input.employeeCode || `TK-${newUid.slice(0, 4).toUpperCase()}`, 32),
+    fullName: clip(input.fullName, 120),
+    position: clip(input.position, 140),
+    department: input.department,
+    role: input.role,
+    leaveQuotaAnnual: Math.max(0, Math.min(60, Math.floor(input.leaveQuotaAnnual))),
+    leaveUsedAnnual: 0,
+    leaveQuotaPersonal: Math.max(0, Math.min(60, Math.floor(input.leaveQuotaPersonal))),
+    leaveUsedPersonal: 0,
+    status: 'active',
+    joinedDate: new Date().toISOString().slice(0, 10),
+    updatedAt: serverTimestamp(),
+  });
+  if (input.role === 'executive') {
+    batch.set(doc(db, 'admins', newUid), {
+      email: clip(cleanGmail, 160),
+      grantedAt: serverTimestamp(),
+    });
+  }
+  await batch.commit();
+}
+
+export async function adminDeleteStaffProfile(staffUid: string): Promise<void> {
+  try {
+    const batch = writeBatch(db);
+    batch.delete(doc(db, 'staff_public', staffUid));
+    batch.delete(doc(db, 'staff', staffUid));
+    batch.delete(doc(db, 'admins', staffUid));
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `staff/${staffUid}`);
+  }
+}
+
+export function subscribeAdminUsernames(onData: (items: AdminCredentialEntry[]) => void): () => void {
+  const q = query(collection(db, 'admin_usernames'), limit(50));
+  return onSnapshot(
+    q,
+    (snap) => {
+      onData(
+        snap.docs.map((d) => {
+          const data = d.data();
+          return {
+            username: String(data.username ?? d.id),
+            authEmail: String(data.authEmail ?? ''),
+            ownerUid: String(data.ownerUid ?? ''),
+            displayName: String(data.displayName ?? ''),
+            updatedAt: toIso(data.updatedAt),
+          };
+        })
+      );
+    },
+    (error) => handleFirestoreError(error, OperationType.LIST, 'admin_usernames')
+  );
+}
+
+export async function adminCreateAdminUsernameAccount(input: {
+  username: string;
+  password: string;
+  fullName: string;
+  position: string;
+  department: DepartmentName;
+}): Promise<void> {
+  const normalized = input.username.trim().toLowerCase();
+  if (!/^[a-z0-9_-]{3,40}$/.test(normalized)) {
+    throw new Error('Username ต้องเป็นตัวอักษรภาษาอังกฤษพิมพ์เล็ก ตัวเลข _ หรือ - (3–40 ตัวอักษร)');
+  }
+  if (input.password.length < 8) {
+    throw new Error('รหัสผ่าน Admin ต้องมีความยาวอย่างน้อย 8 ตัวอักษร');
+  }
+
+  const existingDoc = await getDoc(doc(db, 'admin_usernames', normalized));
+  if (existingDoc.exists()) {
+    throw new Error(`Username "${normalized}" ถูกใช้งานแล้ว`);
+  }
+
+  const internalEmail = `${normalized}@admin.takhlisao.local`;
+  const secAuth = getSecondaryAuth();
+  let newUid = '';
+  try {
+    const cred = await createUserWithEmailAndPassword(secAuth, internalEmail, input.password);
+    newUid = cred.user.uid;
+  } finally {
+    await signOut(secAuth).catch(() => {});
+  }
+
+  const batch = writeBatch(db);
+  batch.set(doc(db, 'admins', newUid), {
+    email: clip(internalEmail, 160),
+    grantedAt: serverTimestamp(),
+  });
+  batch.set(doc(db, 'admin_usernames', normalized), {
+    username: normalized,
+    authEmail: clip(internalEmail, 160),
+    ownerUid: newUid,
+    displayName: clip(input.fullName, 120),
+    updatedAt: serverTimestamp(),
+  });
+  batch.set(doc(db, 'staff', newUid), {
+    uid: newUid,
+    gmail: clip(internalEmail, 160),
+    phone: '',
+    role: 'executive',
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+  batch.set(doc(db, 'staff_public', newUid), {
+    uid: newUid,
+    employeeCode: `ADM-${normalized.slice(0, 6).toUpperCase()}`,
+    fullName: clip(input.fullName, 120),
+    position: clip(input.position || 'ผู้ดูแลระบบ อบต.ตาคลี', 140),
+    department: input.department,
+    role: 'executive',
+    leaveQuotaAnnual: 15,
+    leaveUsedAnnual: 0,
+    leaveQuotaPersonal: 10,
+    leaveUsedPersonal: 0,
+    status: 'active',
+    joinedDate: new Date().toISOString().slice(0, 10),
+    updatedAt: serverTimestamp(),
+  });
+  await batch.commit();
+}
+
+export async function adminDeleteAdminUsername(username: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'admin_usernames', username));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `admin_usernames/${username}`);
+  }
+}
+
+export async function adminUpdateStaffProfile(
+  staffUid: string,
+  patch: {
+    fullName: string;
+    position: string;
+    department: DepartmentName;
+    role: StaffRole;
+    leaveQuotaAnnual: number;
+    leaveQuotaPersonal: number;
+    status: StaffMember['status'];
+    phone?: string;
+    gmail?: string;
+  }
+): Promise<void> {
+  try {
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'staff_public', staffUid), {
+      fullName: clip(patch.fullName, 120),
+      position: clip(patch.position, 140),
+      department: patch.department,
+      role: patch.role,
+      leaveQuotaAnnual: Math.max(0, Math.min(60, Math.floor(patch.leaveQuotaAnnual))),
+      leaveQuotaPersonal: Math.max(0, Math.min(60, Math.floor(patch.leaveQuotaPersonal))),
+      status: patch.status,
+      updatedAt: serverTimestamp(),
+    });
+
+    const privRef = doc(db, 'staff', staffUid);
+    const privSnap = await getDoc(privRef);
+    if (privSnap.exists()) {
+      batch.update(privRef, {
+        role: patch.role,
+        ...(patch.phone !== undefined ? { phone: clip(patch.phone, 32) } : {}),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    const emailForAdmin = (patch.gmail || privSnap.data()?.gmail || '').toLowerCase();
+    if (patch.role === 'executive' && emailForAdmin) {
+      batch.set(doc(db, 'admins', staffUid), {
+        email: clip(emailForAdmin, 160),
+        grantedAt: serverTimestamp(),
+      });
+    } else if (patch.role !== 'executive' && emailForAdmin !== 'takhlisao@gmail.com') {
+      batch.delete(doc(db, 'admins', staffUid));
+    }
+
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `staff_public/${staffUid}`);
+  }
+}
+
+export async function adminUpdateTaxRecord(
+  tax: TaxRecord,
+  patch: {
+    taxpayerName: string;
+    address: string;
+    category: TaxCategory;
+    fiscalYear: string;
+    amount: number;
+    dueDate: string;
+  }
+): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'taxes', tax.id), {
+      taxpayerName: clip(patch.taxpayerName, 140),
+      address: clip(patch.address, 250),
+      category: patch.category,
+      fiscalYear: clip(patch.fiscalYear, 10),
+      amount: tax.status === 'pending' ? Math.max(1, Math.round(patch.amount * 100) / 100) : tax.amount,
+      dueDate: clip(patch.dueDate, 20),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `taxes/${tax.id}`);
+  }
+}
+
+export async function adminDeleteTaxRecord(taxId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'taxes', taxId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `taxes/${taxId}`);
+  }
+}
+
+export async function adminUpdateNewsArticle(
+  newsId: string,
+  patch: {
+    title: string;
+    summary: string;
+    content: string;
+    category: NewsCategory;
+    department: DepartmentName;
+    pinned: boolean;
+  }
+): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'news', newsId), {
+      title: clip(patch.title, 220),
+      summary: clip(patch.summary, 500),
+      content: clip(patch.content, 5000),
+      category: patch.category,
+      department: patch.department,
+      pinned: patch.pinned,
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `news/${newsId}`);
+  }
+}
+
+export async function adminDeleteNewsArticle(newsId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'news', newsId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `news/${newsId}`);
+  }
+}
+
+export async function adminDeleteComplaint(complaintId: string): Promise<void> {
+  try {
+    const batch = writeBatch(db);
+    batch.delete(doc(db, 'complaints', complaintId));
+    batch.delete(doc(db, 'complaint_tracking', complaintId));
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `complaints/${complaintId}`);
+  }
+}
+
+export async function adminCreateMeetingRoom(input: {
+  name: string;
+  floor: string;
+  capacity: number;
+  equipment: string;
+}): Promise<void> {
+  const id = makeDocId('rm');
+  try {
+    await setDoc(doc(db, 'meeting_rooms', id), {
+      name: clip(input.name, 140),
+      floor: clip(input.floor, 80),
+      capacity: Math.max(1, Math.min(500, Math.floor(input.capacity))),
+      equipment: clip(input.equipment, 240),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `meeting_rooms/${id}`);
+  }
+}
+
+export async function adminDeleteRecord(
+  colName: 'tasks' | 'documents' | 'leaves' | 'assets' | 'meeting_rooms' | 'meetings' | 'notifications',
+  docId: string
+): Promise<void> {
+  try {
+    await deleteDoc(doc(db, colName, docId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `${colName}/${docId}`);
+  }
+}
+
+// ==========================================
+// 6. Admin-Editable Citizen Portal Content & Contacts
+// ==========================================
+export const DEFAULT_CITIZEN_PORTAL_CONFIG: CitizenPortalConfig = {
+  organizationName: 'องค์การบริหารส่วนตำบลตาคลี',
+  locationSubtitle: 'อำเภอตาคลี จังหวัดนครสวรรค์',
+  heroTitle: 'ศูนย์บริการประชาชนออนไลน์ อบต.ตาคลี',
+  heroSubtitle:
+    'บริการสำหรับประชาชนโดยตรง ไม่ต้องสมัครสมาชิก ใช้งานสะดวกทั้งบนมือถือและคอมพิวเตอร์ แจ้งเหตุร้องเรียน ชำระภาษีและค่าธรรมเนียม ติดตามสถานะคำร้อง และติดต่อเจ้าหน้าที่ประจำกองได้ทันที',
+  heroBadgeText: 'One-Stop Civic Service · 24 หมู่บ้าน',
+  heroSubCaption: 'โปร่งใส รวดเร็ว ตรวจสอบได้ทุกขั้นตอน',
+  announcementEnabled: false,
+  announcementText: '',
+  officeAddress: 'หมู่ 1 ตำบลตาคลี อำเภอตาคลี จังหวัดนครสวรรค์ 60140',
+  centralPhone: '056-261-100',
+  emergencyPhone: '056-261-199',
+  officialEmail: 'contact@takhlisao.go.th',
+  lineId: '@takhlisao',
+  officeHours: 'จันทร์–ศุกร์ 08:30–16:30 น. (บริการออนไลน์ 24 ชม.)',
+  promptPayAccountName: 'องค์การบริหารส่วนตำบลตาคลี',
+  promptPayNumber: '0994000160140',
+  taxGuideNote:
+    'ค้นหายอดภาษีด้วยเลขประจำตัวประชาชน ชื่อ หรือรหัสอ้างอิง ชำระผ่าน PromptPay และพิมพ์ใบเสร็จได้ทันที',
+  divisions: [
+    {
+      department: 'สำนักปลัด',
+      scope: 'งานรับเรื่องราวร้องทุกข์ งานธุรการ งานสวัสดิการสังคม และติดต่อราชการทั่วไป',
+      phone: '056-261-100',
+      extension: 'ต่อ 101–103',
+      hours: 'จันทร์–ศุกร์ 08:30–16:30 น.',
+    },
+    {
+      department: 'งานป้องกันและบรรเทาสาธารณภัย',
+      scope: 'เหตุด่วนเพลิงไหม้ อุบัติภัย น้ำท่วม ต้นไม้ล้ม กู้ภัยเคลื่อนที่เร็ว',
+      phone: '056-261-199',
+      extension: 'สายด่วนฉุกเฉิน',
+      hours: 'เปิดรับแจ้งเหตุตลอด 24 ชั่วโมง',
+    },
+    {
+      department: 'กองคลัง',
+      scope: 'ชำระภาษีที่ดินและสิ่งปลูกสร้าง ภาษีป้าย ค่าธรรมเนียมขยะ และใบเสร็จรับเงิน',
+      phone: '056-261-104',
+      extension: 'ต่อ 201–204',
+      hours: 'จันทร์–ศุกร์ 08:30–16:30 น.',
+    },
+    {
+      department: 'กองช่าง',
+      scope: 'ซ่อมถนน ทางเท้า ไฟฟ้าส่องสว่าง ประปาหมู่บ้าน และขออนุญาตก่อสร้าง',
+      phone: '056-261-105',
+      extension: 'ต่อ 301–302',
+      hours: 'จันทร์–ศุกร์ 08:30–16:30 น.',
+    },
+    {
+      department: 'กองสาธารณสุขและสิ่งแวดล้อม',
+      scope: 'จัดเก็บขยะมูลฝอย เหตุรำคาญด้านมลพิษ สุขาภิบาล และสิ่งแวดล้อม',
+      phone: '056-261-106',
+      extension: 'ต่อ 401',
+      hours: 'จันทร์–ศุกร์ 08:30–16:30 น.',
+    },
+    {
+      department: 'กองการศึกษา ศาสนา และวัฒนธรรม',
+      scope: 'ศูนย์พัฒนาเด็กเล็ก กีฬาชุมชน ประเพณีท้องถิ่น และกิจกรรมเยาวชน',
+      phone: '056-261-107',
+      extension: 'ต่อ 501',
+      hours: 'จันทร์–ศุกร์ 08:30–16:30 น.',
+    },
+  ],
+};
+
+function parseDivisions(raw: unknown): DivisionContactItem[] {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    return DEFAULT_CITIZEN_PORTAL_CONFIG.divisions;
+  }
+  const parsed = raw
+    .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object')
+    .slice(0, 15)
+    .map((d) => ({
+      department: clip(String(d.department ?? 'หน่วยงาน'), 100),
+      scope: clip(String(d.scope ?? ''), 300),
+      phone: clip(String(d.phone ?? ''), 32),
+      extension: clip(String(d.extension ?? ''), 60),
+      hours: clip(String(d.hours ?? ''), 120),
+    }))
+    .filter((d) => d.department.length > 0 && d.phone.length > 0);
+  return parsed.length > 0 ? parsed : DEFAULT_CITIZEN_PORTAL_CONFIG.divisions;
+}
+
+export function subscribeCitizenPortalConfig(
+  onData: (config: CitizenPortalConfig) => void
+): () => void {
+  return onSnapshot(
+    doc(db, 'portal_config', 'citizen'),
+    (snap) => {
+      if (!snap.exists()) {
+        onData(DEFAULT_CITIZEN_PORTAL_CONFIG);
+        return;
+      }
+      const d = snap.data();
+      onData({
+        organizationName: String(d.organizationName || DEFAULT_CITIZEN_PORTAL_CONFIG.organizationName),
+        locationSubtitle: String(d.locationSubtitle || DEFAULT_CITIZEN_PORTAL_CONFIG.locationSubtitle),
+        heroTitle: String(d.heroTitle || DEFAULT_CITIZEN_PORTAL_CONFIG.heroTitle),
+        heroSubtitle: String(d.heroSubtitle || DEFAULT_CITIZEN_PORTAL_CONFIG.heroSubtitle),
+        heroBadgeText: String(d.heroBadgeText || DEFAULT_CITIZEN_PORTAL_CONFIG.heroBadgeText),
+        heroSubCaption: String(d.heroSubCaption || DEFAULT_CITIZEN_PORTAL_CONFIG.heroSubCaption),
+        announcementEnabled: Boolean(d.announcementEnabled),
+        announcementText: String(d.announcementText ?? ''),
+        officeAddress: String(d.officeAddress || DEFAULT_CITIZEN_PORTAL_CONFIG.officeAddress),
+        centralPhone: String(d.centralPhone || DEFAULT_CITIZEN_PORTAL_CONFIG.centralPhone),
+        emergencyPhone: String(d.emergencyPhone || DEFAULT_CITIZEN_PORTAL_CONFIG.emergencyPhone),
+        officialEmail: String(d.officialEmail || DEFAULT_CITIZEN_PORTAL_CONFIG.officialEmail),
+        lineId: String(d.lineId || DEFAULT_CITIZEN_PORTAL_CONFIG.lineId),
+        officeHours: String(d.officeHours || DEFAULT_CITIZEN_PORTAL_CONFIG.officeHours),
+        promptPayAccountName: String(
+          d.promptPayAccountName || DEFAULT_CITIZEN_PORTAL_CONFIG.promptPayAccountName
+        ),
+        promptPayNumber: String(d.promptPayNumber || DEFAULT_CITIZEN_PORTAL_CONFIG.promptPayNumber),
+        taxGuideNote: String(d.taxGuideNote ?? DEFAULT_CITIZEN_PORTAL_CONFIG.taxGuideNote),
+        divisions: parseDivisions(d.divisions),
+        updatedByName: d.updatedByName ? String(d.updatedByName) : undefined,
+        updatedAt: d.updatedAt ? toIso(d.updatedAt) : undefined,
+      });
+    },
+    (error) => {
+      console.warn('Citizen portal config fallback:', error);
+      onData(DEFAULT_CITIZEN_PORTAL_CONFIG);
+    }
+  );
+}
+
+export async function adminSaveCitizenPortalConfig(
+  config: Omit<CitizenPortalConfig, 'updatedAt' | 'updatedByName'>,
+  actorName: string
+): Promise<void> {
+  const cleanDivisions = config.divisions
+    .map((div) => ({
+      department: clip(div.department, 100),
+      scope: clip(div.scope, 300),
+      phone: clip(div.phone, 32),
+      extension: clip(div.extension, 60),
+      hours: clip(div.hours, 120),
+    }))
+    .filter((div) => div.department.length > 0 && div.phone.length > 0)
+    .slice(0, 15);
+
+  if (cleanDivisions.length === 0) {
+    throw new Error('กรุณาระบุช่องทางติดต่ออย่างน้อย 1 กอง / หน่วยงาน');
+  }
+
+  try {
+    await setDoc(doc(db, 'portal_config', 'citizen'), {
+      organizationName: clip(config.organizationName || DEFAULT_CITIZEN_PORTAL_CONFIG.organizationName, 140),
+      locationSubtitle: clip(config.locationSubtitle || DEFAULT_CITIZEN_PORTAL_CONFIG.locationSubtitle, 160),
+      heroTitle: clip(config.heroTitle || DEFAULT_CITIZEN_PORTAL_CONFIG.heroTitle, 200),
+      heroSubtitle: clip(config.heroSubtitle || DEFAULT_CITIZEN_PORTAL_CONFIG.heroSubtitle, 500),
+      heroBadgeText: clip(config.heroBadgeText || DEFAULT_CITIZEN_PORTAL_CONFIG.heroBadgeText, 120),
+      heroSubCaption: clip(config.heroSubCaption || DEFAULT_CITIZEN_PORTAL_CONFIG.heroSubCaption, 160),
+      announcementEnabled: Boolean(config.announcementEnabled),
+      announcementText: clip(config.announcementText, 400),
+      officeAddress: clip(config.officeAddress || DEFAULT_CITIZEN_PORTAL_CONFIG.officeAddress, 250),
+      centralPhone: clip(config.centralPhone || DEFAULT_CITIZEN_PORTAL_CONFIG.centralPhone, 32),
+      emergencyPhone: clip(config.emergencyPhone || DEFAULT_CITIZEN_PORTAL_CONFIG.emergencyPhone, 32),
+      officialEmail: clip(config.officialEmail || DEFAULT_CITIZEN_PORTAL_CONFIG.officialEmail, 120),
+      lineId: clip(config.lineId || DEFAULT_CITIZEN_PORTAL_CONFIG.lineId, 80),
+      officeHours: clip(config.officeHours || DEFAULT_CITIZEN_PORTAL_CONFIG.officeHours, 160),
+      promptPayAccountName: clip(
+        config.promptPayAccountName || DEFAULT_CITIZEN_PORTAL_CONFIG.promptPayAccountName,
+        140
+      ),
+      promptPayNumber: clip(config.promptPayNumber || DEFAULT_CITIZEN_PORTAL_CONFIG.promptPayNumber, 40),
+      taxGuideNote: clip(config.taxGuideNote, 400),
+      divisions: cleanDivisions,
+      updatedByName: clip(actorName || 'ผู้ดูแลระบบ', 120),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, 'portal_config/citizen');
   }
 }
